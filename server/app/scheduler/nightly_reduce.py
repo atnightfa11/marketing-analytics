@@ -160,31 +160,48 @@ def _split_inactivity_sessions(
     return sessions
 
 
-def _rolling_session_count(reports: list[RawReport]) -> float:
+def _rolling_session_counts(reports: list[RawReport]) -> tuple[float, int | None]:
+    """Keep event totals unchanged; count conversions once per inactivity session.
+
+    Missing identities or aggregate imports make the converted-session count
+    unknowable for the whole day, rather than implying a zero conversion rate.
+    """
     timestamps_by_identity: dict[str, list[dt.datetime]] = defaultdict(list)
+    conversion_times_by_identity: dict[str, set[dt.datetime]] = defaultdict(set)
     fallback_sessions = 0.0
+    complete = True
     for report in reports:
         payload = report.payload if isinstance(report.payload, dict) else {}
         if payload.get("historical_import"):
+            complete = False
             if report.kind == "sessions":
                 fallback_sessions += _raw_report_value(report)
             continue
         visitor_hmac = payload.get("_visitor_day_hmac")
-        if isinstance(visitor_hmac, str) and visitor_hmac:
-            timestamps_by_identity[f"visitor:{visitor_hmac}"].append(_event_timestamp(report))
-            continue
         session_hmac = payload.get("_session_hmac")
-        if isinstance(session_hmac, str) and session_hmac:
-            timestamps_by_identity[f"session:{session_hmac}"].append(_event_timestamp(report))
-        elif report.kind == "sessions":
-            fallback_sessions += _raw_report_value(report)
+        if isinstance(visitor_hmac, str) and visitor_hmac:
+            identity = f"visitor:{visitor_hmac}"
+        elif isinstance(session_hmac, str) and session_hmac:
+            identity = f"session:{session_hmac}"
+        else:
+            complete = False
+            if report.kind == "sessions":
+                fallback_sessions += _raw_report_value(report)
+            continue
+        timestamp = _event_timestamp(report)
+        timestamps_by_identity[identity].append(timestamp)
+        if report.kind == "conversions":
+            conversion_times_by_identity[identity].add(timestamp)
 
     max_gap_seconds = max(1, settings.SESSION_WINDOW_MINUTES) * 60
-    identified_sessions = sum(
-        len(_split_inactivity_sessions(timestamps, max_gap_seconds=max_gap_seconds))
-        for timestamps in timestamps_by_identity.values()
-    )
-    return float(identified_sessions) + fallback_sessions
+    identified_sessions = converted_sessions = 0
+    for identity, timestamps in timestamps_by_identity.items():
+        visits = _split_inactivity_sessions(timestamps, max_gap_seconds=max_gap_seconds)
+        identified_sessions += len(visits)
+        conversion_times = conversion_times_by_identity.get(identity)
+        if conversion_times:
+            converted_sessions += sum(any(timestamp in conversion_times for timestamp in visit) for visit in visits)
+    return float(identified_sessions) + fallback_sessions, converted_sessions if complete else None
 
 
 def _engagement_totals(reports: list[RawReport]) -> tuple[int, float, float]:
@@ -729,13 +746,14 @@ async def _reduce_site_day(
                 settings.AGGREGATE_DP_EPSILON, max(0.0, report.epsilon_used)
             )
 
+    session_counts_by_site_day = {
+        key: _rolling_session_counts(reports) for key, reports in raw_reports_by_site_day.items()
+    }
     for (site_id, metric, window_start), items in raw_buckets.items():
         plan = plan_map.get(site_id, "free")
         window_end = window_start + dt.timedelta(days=1)
         if metric == "sessions":
-            base_value = _rolling_session_count(
-                raw_reports_by_site_day.get((site_id, plan, window_start.date()), items)
-            )
+            base_value, _ = session_counts_by_site_day[(site_id, plan, window_start.date())]
         else:
             base_value = sum(_raw_report_value(item) for item in items)
         if base_value <= 0:
@@ -772,6 +790,16 @@ async def _reduce_site_day(
             await _apply_standard_traffic_consistency(session, site_id=site_id, day=day)
 
     for (site_id, plan, day), reports_for_day in raw_reports_by_site_day.items():
+        observed_sessions, converted_sessions = session_counts_by_site_day[(site_id, plan, day)]
+        if converted_sessions is not None:
+            # Store the matched observed pair, including zero conversions. Using
+            # a noised KPI denominator here would change the meaning of the rate.
+            for metric, value in (("observed_sessions", observed_sessions), ("converted_sessions", converted_sessions)):
+                await _upsert_window(
+                    session, site_id=site_id, plan=plan, metric=metric,
+                    window_start=_day_start(day), window_end=_day_start(day + dt.timedelta(days=1)),
+                    value=value, variance=0.0,
+                )
         engagement_session_count, bounced_sessions, visit_duration_seconds = _engagement_totals(reports_for_day)
         if engagement_session_count <= 0:
             continue

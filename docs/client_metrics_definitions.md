@@ -18,7 +18,7 @@ This document defines how API/dashboard metrics are calculated for all plan tier
   - Pro: reduced LDP estimate from `sessions` randomized-response reports.
 - `uniques` / dashboard `Visitors`: reduced estimate from daily presence events. Solo and Standard use a daily `standard-id-v3` HMAC for dedupe. The HMAC input includes site/reporting-day, request IP prefix, full User-Agent, and a browser/edge timezone hint when available. Raw IP and raw User-Agent are used transiently and are not persisted. Multi-day visitor totals sum daily visitors, not deduplicated people over the entire range.
 - `conversions`: sum of reduced `conversions` events.
-- `conversion_rate`: `conversions / sessions` (derived after aggregation; no extra DP noise term).
+- `conversion_rate`: sessions containing at least one accepted `conversions` event divided by observed sessions in the same reporting windows. The API returns a fraction (0.10 = 10%), not conversions per session. See the coverage rules below.
 - `revenue`: sum of reduced `revenue` events.
 
 Dashboard-derived engagement metrics:
@@ -28,6 +28,20 @@ Dashboard-derived engagement metrics:
 - `visit_duration`: `visit_duration_seconds / sessions`. Duration is the time from the first to the last measured pageview/conversion/revenue interaction in each visit, split after 30 minutes of inactivity by default. There is no inferred time after the final interaction and no heartbeat-based active-time measurement. A single-interaction visit contributes zero seconds. Older raw rows without event timestamps fall back to server receipt timestamps. Site KPI and segment rollups share this calculation.
 
 These engagement corrections apply to newly reduced days and rebuildable retained raw days. Purged history keeps its previously published values; it cannot be recomputed exactly.
+
+## Session conversion rate
+
+For Solo and Standard, every existing conversion type qualifies, including explicit custom conversions, form submissions, telephone clicks, and outbound clicks. No new key-event configuration is required. Pageviews and standalone revenue events do not qualify; a purchase qualifies when its conversion event is sent. This does not change what is captured or verify that an automatically captured form submission became a successful lead.
+
+- A visit with three form submissions and one telephone click contributes four conversion events but **one converted session**. Overall converted sessions are deduplicated across conversion types, not summed from type-level counts.
+- Session boundaries use the existing daily identity and `SESSION_WINDOW_MINUTES` inactivity timeout (30 minutes by default). The client event timestamp is used where available, with server receipt time as the legacy fallback. Returning after the inactivity timeout is another session.
+- The reducer persists two matched daily counts in `dp_windows`: `observed_sessions` and `converted_sessions`. They contain no visitor/session identifiers and survive raw purge. Both are observed counts without DP noise; the rate does not divide by Standard's separately noised displayed sessions. Existing conversion-event totals and their publication behavior are unchanged.
+- The period rate is `sum(converted_sessions) / sum(observed_sessions)`, not an average of daily percentages. A fully measured period with sessions but no conversions has a rate of zero. A period with no sessions has no rate.
+- Missing session identities, aggregate-only imports, and old windows without both counters make the period's rate unavailable. `/api/metrics` omits `conversion_rate` rather than treating missing evidence as zero or silently reporting only the covered days. Existing counts remain available. Purged event totals alone cannot reconstruct converted sessions.
+- `/api/metrics` supports `metrics=conversion_rate` on its own. Date-only `start`/`end` bounds include both named reporting dates; explicit datetime bounds select fully contained windows. The internal counter names are not added to its metric list.
+- Insights use the same counts and require complete conversion-rate coverage in both periods before describing a change in session conversion rate. Their significance/volume checks remain separate from reporting an observed rate.
+
+Rollout: deploy the API and worker together. No Alembic migration or SDK change is required. New reductions write the counters; an explicit reducer rerun can populate retained, complete raw days. Do not rebuild already-purged days, infer converted sessions from imported event totals, or remove purge safeguards to backfill. The LDP/Pro path and visitor-based conversion rates are unchanged and do not gain this metric.
 
 ## GA4 comparison reference
 
@@ -41,6 +55,7 @@ Google Analytics 4 and Valid use similar top-level concepts, but the collection 
 | `sessions` | Sessions | Similar concept, different identity. GA4 sessions use GA identifiers and default to a 30-minute inactivity timeout. Valid uses a daily rotating, server-derived `standard-id-v3` HMAC and the same rolling inactivity concept, then publishes daily aggregate windows. |
 | Visitors (`uniques`) | Total users or Users/Active users | Directionally comparable, not equivalent. GA4 Total users counts unique user IDs that triggered events, while GA4 Reports often show Active users as Users. Valid does not use cookies or persistent browser identifiers; Standard visitors use a daily server-derived HMAC and may still differ from GA4 because Valid does not set a persistent client ID. |
 | `conversions` | Key events / configured conversion events | Comparable only when both products are configured to fire on the same actions. GA4 key events depend on GA4 event configuration; Valid conversions depend on explicit or auto-conversion capture in the Valid SDK. |
+| `conversion_rate` | Session key event rate | Same session-based formula when the qualifying actions match. Valid counts a session once even if several conversion events fire. Identity/session definitions still differ; this is not GA4's user key event rate. |
 | `revenue` | Purchase revenue / event value | Comparable only when both products receive the same commerce or value events. GA4 purchase revenue is tied to purchase/refund semantics; Valid revenue is the sum of accepted `revenue` events. |
 
 Expected investigation checklist for large aggregate gaps:
@@ -114,7 +129,7 @@ Quality notes:
 - Standard aggregate windows publish daily. Independently noised Pageviews, Sessions, and Visitors are projected onto the valid order `Pageviews >= Sessions >= Visitors`; deterministic post-processing preserves the central-DP guarantee while avoiding impossible-looking output on small sites.
 - Dashboard date labels preserve the date stamped on full-day aggregate windows. Shorter free/live windows are grouped into days using the site's reporting timezone.
 - From the October 24 reporting-timezone release onward, new events and daily identity rotation use the site's active reporting day. Forecasts exclude the incomplete site-local day. Historical UTC aggregates retain their existing date labels; neither a settings change nor the migration rebuckets purged history. Timezone changes take effect at a scheduled local midnight after the current reporting day; the transition day can be shorter or longer than 24 hours. The settings API exposes the active timezone and pending effective time.
-- `conversion_rate`, `bounce_rate`, and `visit_duration` are derived from already published aggregates.
+- `conversion_rate` is derived from matched observed session counts, not conversion-event totals or noised KPI values. `bounce_rate` and `visit_duration` retain their existing published-aggregate calculations.
 - Standard sessionization is replay-resistant and uses daily, server-derived `standard-id-v3` HMAC keys plus event timestamps to split visits after the configured inactivity timeout.
 - Standard differential privacy claims apply to selected KPI aggregate windows. Breakdown rows use aggregate rollups unless a future dimension-level DP mechanism is added.
 - Forecast training uses completed daily aggregate windows only; the current partial day is excluded from training and backtest scoring.

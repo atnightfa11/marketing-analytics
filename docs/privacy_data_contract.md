@@ -15,7 +15,7 @@ This contract defines what each analytics table is allowed to contain and how it
 |---|---|---|---|
 | `raw_reports` | Processing material | Site, metric kind, event day, short-lived event timestamp, coarse payload fields, rotating `standard-id-v3` session/day HMACs, device bucket, country code, timezone hint, hostname, normalized page/source/conversion fields, and campaign/source/medium labels. Page URLs must not retain UTM/query attribution parameters or click-id values. Raw IP and raw User-Agent may be processed transiently to derive the HMACs but are not persisted. | Rows purge after successful reducer watermark and retention window. Default primary retention is 72 hours after reduction. Solo/internal `free` raw purge is guarded by `FREE_RAW_PURGE_ENABLED` until verified in production. |
 | `ldp_reports` | Processing material | Local-DP randomized-response payloads for Pro when enabled | Retention policy to be finalized before Pro public claims. |
-| `dp_windows` | Durable analytics output | Daily/windowed KPI aggregates, variance, confidence intervals, plan, metric | Business reporting retention. |
+| `dp_windows` | Durable analytics output | Daily/windowed KPI aggregates, variance, confidence intervals, plan, metric; matched observed session and converted-session counts for session conversion rate, without identifiers | Business reporting retention. |
 | `breakdown_rollups` | Durable analytics output | Low-dimensional aggregate rows by site, plan, day, dimension, hostname scope, day type, label, metric, value | Business reporting retention. This table must not contain raw payloads, IPs, User-Agent strings, visitor IDs, session IDs, upload token IDs, full referrer URLs, or full query strings. |
 | `segment_rollups` | Durable analytics output | Daily aggregate rows for supported filter combinations such as channel, source, source/medium, campaign, content, term, country, device, page, conversion type, and hostname, plus metric/value | Business reporting retention. This table must not contain raw payloads, IPs, User-Agent strings, visitor IDs, session IDs, upload token IDs, full referrer URLs, full query strings, or paid click-id values. |
 | `reducer_watermarks` | Operational accountability | Site/day/plan reducer status, reducer version, raw count, output counts, reduction time, purge time | Operational retention. |
@@ -38,6 +38,7 @@ The server-stamped reporting timezone and per-event timestamp are short-lived pr
 - Filtered KPI/trend endpoints read from `segment_rollups` for supported segment combinations, falling back to bounded `raw_reports` only for unreduced days.
 - Low-dimensional breakdown output is served from aggregate rollups without k-threshold response gates.
 - Historical import rows are aggregate-only and excluded from dimension rollups.
+- Session conversion rate uses matched `observed_sessions` and `converted_sessions` daily counts computed before raw purge. Each qualifying session counts once regardless of conversion type or repeated actions. The counts contain no identifiers, have no additional DP noise, and are included in reducer output-count reconciliation. Missing identities or aggregate-only history must not be presented as a zero or inferred conversion rate.
 - Historical import rollback is available only while tagged processing rows remain in `raw_reports`. After purge, `historical_import_batches` is an audit record only.
 - Insight endpoints may use `dp_windows`, `breakdown_rollups`, and dashboard notes. If KPI aggregates exist without matching breakdown coverage for the selected period, Insights must say attribution is limited instead of inventing a driver from incomplete data.
 - Dashboard notes are displayed as annotations only. They must not alter KPI aggregates, breakdown rollups, forecasts, or anomaly scoring.
@@ -52,6 +53,8 @@ Solo and Standard retain durable aggregate analytics history while subscribed. T
 ## Differential Privacy Claim Boundary
 
 Standard can claim differential privacy controls only for selected KPI aggregates released through `dp_windows`.
+
+The observed session counters used for session conversion rate are not differentially private. Their location in `dp_windows` does not extend the selected-KPI DP claim to those counts or their derived rate. This correction does not change the existing Standard noise mechanism for conversion-event totals or other KPI counts.
 
 Current breakdown outputs use low-dimensional aggregate rollups. They should not be described as differentially private unless a DP mechanism, contribution bounds, and accounting are added for those dimensions.
 

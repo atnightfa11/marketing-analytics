@@ -14,8 +14,10 @@ from ..dependencies import get_site_plan, require_site_access
 from ..entitlements import enforce_aggregate_retention
 from ..models import BreakdownRollup, DashboardNote, DashboardSite, DpWindow, RawReport, ReducerWatermark, get_session
 from ..reporting_time import site_today
+from ..report_history import published_plan_clause
 from ..scheduler.nightly_reduce import REDUCER_VERSION
 from ..schemas import InsightItem, InsightsResponse
+from ..session_conversions import SESSION_CONVERSION_METRICS, session_conversion_totals
 from ..sql_dates import utc_report_day
 
 router = APIRouter(tags=["metrics"])
@@ -340,21 +342,24 @@ async def _metric_totals(
 ) -> dict[str, float]:
     rows = (
         await session.execute(
-            select(DpWindow.metric, func.sum(DpWindow.value))
+            select(DpWindow)
             .where(
                 DpWindow.site_id == site_id,
-                DpWindow.plan == plan,
-                DpWindow.metric.in_(METRICS),
+                published_plan_clause(DpWindow, plan),
+                DpWindow.metric.in_(set(METRICS) | SESSION_CONVERSION_METRICS),
                 DpWindow.window_start >= _day_start(start_day),
                 DpWindow.window_start < _day_start(end_day + dt.timedelta(days=1)),
             )
-            .group_by(DpWindow.metric)
         )
-    ).all()
+    ).scalars().all()
     totals = {metric: 0.0 for metric in METRICS}
-    for metric, value in rows:
-        if metric in totals:
-            totals[metric] = max(0.0, float(value or 0.0))
+    for row in rows:
+        if row.metric in totals:
+            totals[row.metric] += max(0.0, row.value)
+    conversions = session_conversion_totals(rows)
+    if conversions is not None:
+        totals["observed_sessions"] = conversions.sessions
+        totals["converted_sessions"] = conversions.converted_sessions
     return totals
 
 
@@ -584,10 +589,10 @@ def _conversion_rate_insight(
     current_totals: dict[str, float],
     previous_totals: dict[str, float],
 ) -> InsightItem | None:
-    current_sessions = current_totals.get("sessions", 0.0)
-    previous_sessions = previous_totals.get("sessions", 0.0)
-    current_conversions = current_totals.get("conversions", 0.0)
-    previous_conversions = previous_totals.get("conversions", 0.0)
+    current_sessions = current_totals.get("observed_sessions", 0.0)
+    previous_sessions = previous_totals.get("observed_sessions", 0.0)
+    current_conversions = current_totals.get("converted_sessions", 0.0)
+    previous_conversions = previous_totals.get("converted_sessions", 0.0)
     if min(current_sessions, previous_sessions) < 25 or max(current_conversions, previous_conversions) < 3:
         return None
     current_rate = current_conversions / current_sessions
@@ -605,10 +610,10 @@ def _conversion_rate_insight(
     return InsightItem(
         type="conversion_rate_shift",
         severity=severity,
-        label="Conversion rate",
+        label="Session conversion rate",
         text=(
-            f"Goal completion rate {direction} from {_format_percent(previous_rate)} to {_format_percent(current_rate)}. "
-            f"Sessions changed by {_format_value('sessions', sessions_delta)} while goal completions changed by "
+            f"Session conversion rate {direction} from {_format_percent(previous_rate)} to {_format_percent(current_rate)}. "
+            f"Observed sessions changed by {_format_value('sessions', sessions_delta)} while converted sessions changed by "
             f"{_format_value('conversions', conversions_delta)}."
         ),
         metric="conversions",

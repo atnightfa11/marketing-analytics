@@ -228,6 +228,7 @@ def test_real_reduction_purge_and_history_after_plan_change(monkeypatch, plan):
     from app.scheduler import nightly_reduce as reducer
     from app.report_history import published_plan_clause
     from app.routers import imports
+    from app.routers.metrics import get_metrics
     from app.schemas import HistoricalImportRow
 
     monkeypatch.setattr(reducer.settings, "RAW_REPORT_RETENTION_HOURS", 0)
@@ -248,6 +249,13 @@ def test_real_reduction_purge_and_history_after_plan_change(monkeypatch, plan):
                         "_device_bucket": "mobile", "_country_code": "US",
                         "_session_hmac": f"session-{number}", "_visitor_day_hmac": f"visitor-{number}",
                     }))
+            for conversion_type in ("form_submit", "tel_click"):
+                session.add(models.RawReport(
+                    site_id=site_id, kind="conversions", day=day,
+                    server_received_at=received + dt.timedelta(seconds=10), epsilon_used=1, sampling_rate=1,
+                    payload={"conversion_type": conversion_type, "_visitor_day_hmac": "visitor-0",
+                             "_session_hmac": "session-0", "url": "/test"},
+                ))
             await session.commit()
             await reducer.reduce_reports(session, start_day=day, end_day=day, site_id=site_id)
         async with models.async_session_factory() as session:
@@ -262,6 +270,11 @@ def test_real_reduction_purge_and_history_after_plan_change(monkeypatch, plan):
                                                                  published_plan_clause(table, record.plan)))).all()
                 assert rows
                 assert {row.plan for row in rows} == {plan}
+            rate = await get_metrics(site_id=site_id, start=day.isoformat(), end=day.isoformat(),
+                                     metrics=["conversion_rate"], plan=record.plan, session=session)
+            assert len(rate.metrics) == 1
+            assert rate.metrics[0].metric == "conversion_rate"
+            assert rate.metrics[0].value == pytest.approx(1 / 3)
             # An aggregate-only upload cannot reconstruct a purged live day.
             assert watermark.dp_window_count > 0 and watermark.breakdown_rollup_count > 0
             overlaps, replaceable = await imports._find_existing_import_overlaps(

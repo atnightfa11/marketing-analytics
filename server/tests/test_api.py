@@ -4720,7 +4720,7 @@ async def test_legacy_history_uses_one_published_version_independent_of_site_pla
     assert free_metrics["pageviews"]["value"] == 100.0
     assert free_metrics["sessions"]["value"] == 50.0
     assert free_metrics["conversions"]["value"] == 25.0
-    assert free_metrics["conversion_rate"]["value"] == 0.5
+    assert "conversion_rate" not in free_metrics  # Legacy event totals cannot recover converted sessions.
 
     await _set_site_plan(site_id, "standard")
     standard_aggregate = client.get(
@@ -4738,7 +4738,7 @@ async def test_legacy_history_uses_one_published_version_independent_of_site_pla
     assert standard_metrics["pageviews"]["value"] == 100.0
     assert standard_metrics["sessions"]["value"] == 50.0
     assert standard_metrics["conversions"]["value"] == 25.0
-    assert standard_metrics["conversion_rate"]["value"] == 0.5
+    assert "conversion_rate" not in standard_metrics
 
 
 @pytest.mark.asyncio
@@ -4930,6 +4930,10 @@ async def test_metrics_sums_windows_within_selected_range(client):
         value=2.0,
         window_start=start + timedelta(minutes=15),
     )
+    for offset, observed in ((0, 2.0), (15, 4.0)):
+        for metric, value in (("observed_sessions", observed), ("converted_sessions", 1.0)):
+            await _insert_dp_window(site_id=site_id, plan="free", metric=metric, value=value,
+                                    window_start=start + timedelta(minutes=offset), variance=0.0)
 
     metrics_resp = client.get("/api/metrics", params={"site_id": site_id})
     assert metrics_resp.status_code == 200
@@ -4937,7 +4941,161 @@ async def test_metrics_sums_windows_within_selected_range(client):
     assert metrics_map["pageviews"]["value"] == 7.0
     assert metrics_map["sessions"]["value"] == 6.0
     assert metrics_map["conversions"]["value"] == 3.0
-    assert metrics_map["conversion_rate"]["value"] == pytest.approx(3.0 / 6.0, rel=1e-6)
+    assert metrics_map["conversion_rate"]["value"] == pytest.approx(2.0 / 6.0, rel=1e-6)
+    assert "observed_sessions" not in metrics_map
+    assert "converted_sessions" not in metrics_map
+
+
+@pytest.mark.parametrize("plan", ["free", "standard"])
+@pytest.mark.asyncio
+async def test_session_conversion_rate_dedupes_visits_and_survives_purge(client, monkeypatch, plan):
+    from app.scheduler import nightly_reduce
+
+    site_id = f"session-conversion-rate-{plan}"
+    day = date(2026, 5, 21)
+    start = datetime(2026, 5, 21, 12, tzinfo=timezone.utc)
+    await _set_site_plan(site_id, plan)
+    monkeypatch.setattr(nightly_reduce, "_laplace_noise", lambda *args: 2.0)
+    # A converts repeatedly, then returns after inactivity without converting.
+    # B converts twice. C has revenue only, not a qualifying conversion event.
+    events = [
+        ("a", 0, "sessions", None), ("a", 0, "pageviews", None),
+        ("a", 60, "conversions", "form_submit"), ("a", 120, "conversions", "form_submit"),
+        ("a", 180, "conversions", "tel_click"), ("a", 240, "conversions", "outbound_click"),
+        ("a", 3601, "pageviews", None),
+        ("b", 0, "sessions", None), ("b", 0, "pageviews", None),
+        ("b", 60, "conversions", "custom_signup"), ("b", 120, "conversions", "custom_signup"),
+        ("c", 0, "sessions", None), ("c", 0, "pageviews", None), ("c", 60, "revenue", None),
+    ]
+    for visitor, seconds, kind, conversion_type in events:
+        stamp = start + timedelta(seconds=seconds)
+        await _insert_raw_report(
+            site_id=site_id, kind=kind, day=day, server_received_at=start + timedelta(hours=2),
+            payload={"_visitor_day_hmac": visitor, "_session_hmac": f"{visitor}-{seconds // 1800}",
+                     "_client_timestamp": stamp.isoformat(), "url": "/", "_hostname": "example.com",
+                     "conversion_type": conversion_type, "value": 20},
+        )
+    async with async_session_factory() as session:
+        await reduce_reports(session, start_day=day, end_day=day)
+        first = {row.metric: row.value for row in (await session.execute(
+            select(DpWindow).where(DpWindow.site_id == site_id)
+        )).scalars()}
+        await reduce_reports(session, start_day=day, end_day=day)
+        repeated = {row.metric: row.value for row in (await session.execute(
+            select(DpWindow).where(DpWindow.site_id == site_id)
+        )).scalars()}
+        assert repeated == first
+        assert first["observed_sessions"] == 4
+        assert first["converted_sessions"] == 2
+        assert first["conversions"] == (6 if plan == "free" else 8)
+
+    response = client.get("/api/metrics", params={"site_id": site_id})
+    assert response.status_code == 200, response.text
+    metrics = {row["metric"]: row for row in response.json()["metrics"]}
+    assert metrics["conversion_rate"]["value"] == 0.5
+    assert metrics["conversions"]["value"] == first["conversions"]
+
+    # The existing purge invariant includes both counter rows in its output count.
+    monkeypatch.setattr(reduce_settings, "RAW_REPORT_PURGE_ENABLED", True)
+    monkeypatch.setattr(reduce_settings, "FREE_RAW_PURGE_ENABLED", True)
+    monkeypatch.setattr(reduce_settings, "RAW_REPORT_RETENTION_HOURS", 0)
+    async with async_session_factory() as session:
+        await purge_reduced_raw_reports(session)
+        await session.commit()
+    assert (await _count_reports(site_id))[0] == 0
+    await _set_site_plan(site_id, "standard" if plan == "free" else "free")
+    response = client.get("/api/metrics", params={"site_id": site_id, "metrics": "conversion_rate"})
+    assert response.status_code == 200, response.text
+    assert [row["metric"] for row in response.json()["metrics"]] == ["conversion_rate"]
+    assert response.json()["metrics"][0]["value"] == 0.5
+
+
+@pytest.mark.parametrize("gap, expected", [(1800, (1.0, 1)), (1801, (2.0, 1))])
+def test_session_conversion_rate_uses_existing_inactivity_boundary(gap, expected):
+    from app.scheduler.nightly_reduce import _rolling_session_counts
+
+    start = datetime(2026, 5, 21, tzinfo=timezone.utc)
+    reports = [SimpleNamespace(kind=kind, payload={"_session_hmac": "legacy-session"},
+                               server_received_at=start + timedelta(seconds=seconds))
+               for seconds, kind in ((0, "pageviews"), (gap, "conversions"))]
+    assert _rolling_session_counts(reports) == expected
+
+
+@pytest.mark.parametrize("extra", ["none", "unidentified", "import"])
+@pytest.mark.asyncio
+async def test_session_conversion_rate_distinguishes_zero_from_unknown(client, extra):
+    site_id = f"session-conversion-coverage-{extra}"
+    day = date(2026, 5, 22)
+    await _set_site_plan(site_id, "free")
+    for kind in ("sessions", "pageviews"):
+        await _insert_raw_report(site_id=site_id, kind=kind, day=day,
+                                 payload={"_visitor_day_hmac": "identified", "url": "/"})
+    if extra != "none":
+        payload = {"historical_import": True, "value": 5} if extra == "import" else {}
+        await _insert_raw_report(site_id=site_id, kind="conversions", day=day, payload=payload)
+    async with async_session_factory() as session:
+        await reduce_reports(session, start_day=day, end_day=day)
+    response = client.get("/api/metrics", params={"site_id": site_id})
+    assert response.status_code == 200, response.text
+    metrics = {row["metric"]: row for row in response.json()["metrics"]}
+    if extra == "none":
+        assert metrics["conversion_rate"]["value"] == 0
+    else:
+        assert "conversion_rate" not in metrics
+
+
+@pytest.mark.asyncio
+async def test_session_conversion_rate_requires_complete_range_coverage(client):
+    site_id = "session-conversion-mixed-history"
+    start = datetime(2026, 5, 23, tzinfo=timezone.utc)
+    await _set_site_plan(site_id, "free")
+    for metric, value in (("pageviews", 10), ("sessions", 10), ("conversions", 8),
+                          ("observed_sessions", 10), ("converted_sessions", 2)):
+        await _insert_dp_window(site_id=site_id, plan="free", metric=metric, value=value, window_start=start)
+    await _insert_dp_window(site_id=site_id, plan="free", metric="sessions", value=100,
+                            window_start=start - timedelta(days=1))
+    response = client.get("/api/metrics", params={"site_id": site_id, "metrics": "conversion_rate"})
+    assert response.status_code == 200, response.text
+    assert response.json()["metrics"] == []
+    response = client.get("/api/metrics", params={"site_id": site_id, "metrics": "conversion_rate",
+                                                 "start": start.isoformat(),
+                                                 "end": (start + timedelta(days=1)).isoformat()})
+    assert response.status_code == 200, response.text
+    assert response.json()["metrics"][0]["value"] == 0.2
+    response = client.get("/api/metrics", params={"site_id": site_id, "metrics": "conversion_rate",
+                                                 "start": start.date().isoformat(), "end": start.date().isoformat()})
+    assert response.status_code == 200, response.text
+    assert response.json()["metrics"][0]["value"] == 0.2
+    for invalid_range in ({"start": "invalid"}, {"start": "2026-05-25", "end": "2026-05-23"}):
+        assert client.get("/api/metrics", params={"site_id": site_id, **invalid_range}).status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_conversion_insight_uses_converted_sessions_not_event_volume(client):
+    from app.routers.insights import _conversion_rate_insight, _metric_totals
+
+    site_id = "conversion-insight-session-evidence"
+    day = date(2026, 5, 25)
+    await _set_site_plan(site_id, "standard")
+    for delta, converted, events in ((-1, 10, 30), (0, 20, 30)):
+        for metric, value in (("pageviews", 200), ("sessions", 100), ("conversions", events),
+                              ("observed_sessions", 100), ("converted_sessions", converted)):
+            await _insert_dp_window(site_id=site_id, plan="free", metric=metric, value=value,
+                                    window_start=datetime(2026, 5, 25, tzinfo=timezone.utc) + timedelta(days=delta))
+    async with async_session_factory() as session:
+        current = await _metric_totals(session=session, site_id=site_id, plan="standard", start_day=day, end_day=day)
+        previous = await _metric_totals(session=session, site_id=site_id, plan="standard",
+                                        start_day=day - timedelta(days=1), end_day=day - timedelta(days=1))
+    insight = _conversion_rate_insight(current, previous)
+    assert insight is not None
+    assert "from 10% to 20%" in insight.text
+    assert "converted sessions changed by 10" in insight.text
+    current["conversions"] = 3000  # Repeating actions alone cannot change the rate.
+    assert _conversion_rate_insight(current, previous) == insight
+    current["converted_sessions"] = previous["converted_sessions"]
+    assert _conversion_rate_insight(current, previous) is None
+    del current["observed_sessions"]
+    assert _conversion_rate_insight(current, previous) is None
 
 
 @pytest.mark.asyncio

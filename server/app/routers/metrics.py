@@ -15,8 +15,27 @@ from ..ldp.rr_decoder import confidence_interval, standard_error
 from ..models import DpWindow, get_session
 from ..report_history import published_plan_clause
 from ..schemas import MetricsResponse, MetricStatistic
+from ..session_conversions import (
+    SESSION_CONVERSION_COVERAGE_METRICS,
+    SESSION_CONVERSION_METRICS,
+    session_conversion_totals,
+)
 
 router = APIRouter(tags=["metrics"])
+
+
+def _window_bound(value: str | None, *, end: bool = False) -> dt.datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid metric date bound") from exc
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    if end and len(value) == 10:
+        parsed += dt.timedelta(days=1)
+    return parsed.astimezone(dt.timezone.utc)
 
 
 @router.get("/metrics", response_model=MetricsResponse)
@@ -30,6 +49,9 @@ async def get_metrics(
     plan: str = Depends(get_site_plan),
     session: AsyncSession = Depends(get_session),
 ):
+    start_bound, end_bound = _window_bound(start), _window_bound(end, end=True)
+    if start_bound and end_bound and start_bound >= end_bound:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid metric date range")
     stmt = select(DpWindow).where(DpWindow.site_id == site_id, published_plan_clause(DpWindow, plan))
     cutoff_day = retention_cutoff_day(plan)
     if cutoff_day is not None:
@@ -45,16 +67,22 @@ async def get_metrics(
                     detail="Solo includes 12 months of aggregate history. Upgrade to Standard for forever aggregate retention.",
                 )
         stmt = stmt.where(DpWindow.window_start >= cutoff_start)
-    if start:
-        stmt = stmt.where(DpWindow.window_start >= start)
-    if end:
-        stmt = stmt.where(DpWindow.window_end <= end)
+    if start_bound:
+        stmt = stmt.where(DpWindow.window_start >= start_bound)
+    if end_bound:
+        stmt = stmt.where(DpWindow.window_end <= end_bound)
+    include_conversion_rate = not metrics or "conversion_rate" in metrics
     if metrics:
-        stmt = stmt.where(DpWindow.metric.in_(metrics))
+        stored_metrics = set(metrics)
+        if include_conversion_rate:
+            stored_metrics |= SESSION_CONVERSION_METRICS | SESSION_CONVERSION_COVERAGE_METRICS
+        stmt = stmt.where(DpWindow.metric.in_(stored_metrics))
     rows = (await session.execute(stmt.order_by(DpWindow.window_start))).scalars().all()
 
     aggregated: dict[str, dict[str, float | dt.datetime | None]] = {}
     for row in rows:
+        if row.metric in SESSION_CONVERSION_METRICS or (metrics and row.metric not in metrics):
+            continue
         bucket = aggregated.setdefault(
             row.metric,
             {"value": 0.0, "variance": 0.0, "published_at": None},
@@ -103,17 +131,17 @@ async def get_metrics(
             if metric in metric_map and forecast_is_fresh(forecast_row):
                 metric_map[metric].has_anomaly = bool(forecast_row.has_anomaly)
 
-    if "conversions" in metric_map and "sessions" in metric_map and metric_map["sessions"].value > 0:
-        conversions = metric_map["conversions"].value
-        sessions = metric_map["sessions"].value
-        conversion_rate = conversions / sessions
+    conversion_totals = session_conversion_totals(rows) if include_conversion_rate else None
+    if conversion_totals is not None:
+        conversion_rate = conversion_totals.rate
         metric_map["conversion_rate"] = MetricStatistic(
             metric="conversion_rate",
             value=conversion_rate,
             variance=0.0,
             standard_error=0.0,
-            # Derived metric; no direct RR/DP variance term, so keep finite for JSON safety.
+            # Descriptive observed proportion, not a forecast or a DP estimate.
             snr=0.0,
+            published_at=conversion_totals.published_at,
             ci80=_ci(conversion_rate, 0.0, 1.2816),
             ci95=_ci(conversion_rate, 0.0, 1.9599),
             has_anomaly=False,
