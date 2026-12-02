@@ -50,7 +50,9 @@ Validate:
 4. Record backup identifier, timestamp, restore duration, counts/totals checked, and exceptions. Confirm recovery-point and recovery-time expectations rather than assuming that the existence of a backup proves recoverability.
 5. Delete the temporary restore and copies according to the backup policy. Treat backup files as sensitive: they include password hashes, credentials, and possibly already-purged processing material. Never commit them or attach them to tickets.
 
-October 21 status: no production backup configuration or restore drill was verified during the outage. This remains a launch prerequisite, not a completed checkbox.
+October 21 status: no production backup configuration or restore drill was verified during the outage.
+
+December 2 evidence: a consistent production logical backup was restored into an isolated local PostgreSQL 17 instance and the new publication-method migration rehearsed successfully. Twelve recorded table counts and all published KPI values/intervals matched the backup before and after migration. The temporary restored database was removed; no restored application or outbound jobs ran. See [the release record](release_2026_12_02.md) for backup location, retention review, and verification details. Automated backup scheduling/retention, Railway PITR, off-provider storage, and a Railway-hosted restore remain unverified; the local restore drill does not complete those requirements.
 
 ## Incident basics
 

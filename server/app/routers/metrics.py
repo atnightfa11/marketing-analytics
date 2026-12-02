@@ -14,6 +14,7 @@ from ..forecast_status import latest_forecasts_by_metric
 from ..ldp.rr_decoder import confidence_interval, standard_error
 from ..models import DpWindow, get_session
 from ..report_history import published_plan_clause
+from ..publication_mechanisms import OBSERVED_V1, window_publication_mechanism
 from ..schemas import MetricsResponse, MetricStatistic
 from ..session_conversions import (
     SESSION_CONVERSION_COVERAGE_METRICS,
@@ -80,6 +81,7 @@ async def get_metrics(
     rows = (await session.execute(stmt.order_by(DpWindow.window_start))).scalars().all()
 
     aggregated: dict[str, dict[str, float | dt.datetime | None]] = {}
+    mechanisms: dict[str, set[str]] = {}
     for row in rows:
         if row.metric in SESSION_CONVERSION_METRICS or (metrics and row.metric not in metrics):
             continue
@@ -87,6 +89,7 @@ async def get_metrics(
             row.metric,
             {"value": 0.0, "variance": 0.0, "published_at": None},
         )
+        mechanisms.setdefault(row.metric, set()).add(window_publication_mechanism(row))
         bucket["value"] = float(bucket["value"] or 0.0) + row.value
         bucket["variance"] = float(bucket["variance"] or 0.0) + max(0.0, row.variance)
         if row.published_at and (
@@ -100,7 +103,7 @@ async def get_metrics(
         variance = float(values["variance"] or 0.0)
         se = standard_error(variance)
         snr = value / se if se > 0 else 0.0
-        if snr < 1.5 or value <= 0:
+        if plan == "pro" and (snr < 1.5 or value <= 0):
             continue
         metric_map[metric] = MetricStatistic(
             metric=metric,
@@ -112,9 +115,10 @@ async def get_metrics(
             ci80=_ci(value, se, 1.2816),
             ci95=_ci(value, se, 1.9599),
             has_anomaly=False,
+            publication_mechanisms=sorted(mechanisms[metric]),
         )
 
-    if "sessions" in metric_map and "pageviews" in metric_map:
+    if plan == "pro" and "sessions" in metric_map and "pageviews" in metric_map:
         sessions_metric = metric_map["sessions"]
         pageviews_metric = metric_map["pageviews"]
         if sessions_metric.value > pageviews_metric.value:
@@ -145,6 +149,7 @@ async def get_metrics(
             ci80=_ci(conversion_rate, 0.0, 1.2816),
             ci95=_ci(conversion_rate, 0.0, 1.9599),
             has_anomaly=False,
+            publication_mechanisms=[OBSERVED_V1],
         )
 
     return MetricsResponse(site_id=site_id, metrics=list(metric_map.values()))

@@ -53,6 +53,14 @@ def migrated_database():
                                     "value, variance, ci80_low, ci80_high, ci95_low, ci95_high) VALUES "
                                     "('migration-history', 'free', 'pageviews', '2026-10-01', '2026-10-02', "
                                     "123, 0, 123, 123, 123, 123)"))
+            await conn.execute(text("INSERT INTO dp_windows (site_id, plan, metric, window_start, window_end, "
+                                    "value, variance, ci80_low, ci80_high, ci95_low, ci95_high) VALUES "
+                                    "('migration-dp-history', 'standard', 'pageviews', '2026-10-01', '2026-10-02', "
+                                    "12.345, 2, 10, 15, 9, 16)"))
+            await conn.execute(text("INSERT INTO reducer_watermarks (site_id, plan, day, reducer_version, status, "
+                                    "raw_report_count, dp_window_count, breakdown_rollup_count, reduced_at) VALUES "
+                                    "('migration-dp-history', 'standard', '2026-10-01', 'rollups-v1', 'success', "
+                                    "12, 1, 1, '2026-10-02')"))
     asyncio.run(seed())
     command.upgrade(config, "head")
     yield config
@@ -64,7 +72,12 @@ def test_migration_preserves_users_and_analytics(migrated_database):
         async with models.async_engine.connect() as conn:
             assert await conn.scalar(text("SELECT auth_version FROM dashboard_users WHERE username='existing'")) == 0
             assert await conn.scalar(text("SELECT value FROM dp_windows WHERE site_id='migration-history'")) == 123
-            assert await conn.scalar(text("SELECT version_num FROM alembic_version")) == "2026_10_24_reporting_timezone"
+            assert await conn.scalar(text("SELECT version_num FROM alembic_version")) == "2026_12_02_publication_method"
+            assert await conn.scalar(text("SELECT publication_mechanism FROM dp_windows WHERE site_id='migration-history'")) == "legacy-observed-v1"
+            legacy = (await conn.execute(text("SELECT value, variance, ci80_low, ci80_high, ci95_low, ci95_high, publication_mechanism "
+                                              "FROM dp_windows WHERE site_id='migration-dp-history'"))).one()
+            assert tuple(legacy) == (12.345, 2, 10, 15, 9, 16, "standard-dp-v1")
+            assert await conn.scalar(text("SELECT publication_mechanism FROM reducer_watermarks WHERE site_id='migration-dp-history'")) == "standard-dp-v1"
             assert await conn.scalar(text("SELECT to_regclass('password_resets')")) is not None
             assert await conn.scalar(text("SELECT to_regclass('site_provisioning')")) is not None
             previous, cutoff = (await conn.execute(text("SELECT previous_reporting_timezone, reporting_timezone_effective_at "
@@ -399,4 +412,67 @@ def test_published_history_and_daily_insights_ignore_database_timezone():
                 totals = await _daily_metric_totals(session=session, site_id="pg-timezone", plan="free", metric="pageviews",
                                                     start_day=start.date(), end_day=start.date())
                 assert totals == {start.date(): 100}
+    asyncio.run(check())
+
+
+def test_concurrent_reduction_pins_observed_publication(monkeypatch):
+    from app.scheduler import nightly_reduce as reducer
+    monkeypatch.setattr(reducer.settings, "RAW_REPORT_PURGE_ENABLED", False)
+
+    def no_noise(*args, **kwargs):
+        raise AssertionError("New Standard publication must not run DP")
+
+    monkeypatch.setattr(reducer, "_laplace_noise", no_noise)
+
+    async def check():
+        await seed_owner("pg-observed")
+        site_id, day = "pg-observed-0", dt.date(2026, 12, 2)
+        async with models.async_session_factory() as session:
+            for _ in range(2):
+                session.add(models.RawReport(site_id=site_id, day=day, kind="pageviews", payload={"url": "/"},
+                                              epsilon_used=1, sampling_rate=1,
+                                              server_received_at=dt.datetime.combine(day, dt.time(), tzinfo=dt.timezone.utc)))
+            await session.commit()
+
+        async def reduce_once():
+            async with models.async_session_factory() as session:
+                await reducer.reduce_reports(session, start_day=day, end_day=day, site_id=site_id)
+
+        await asyncio.wait_for(asyncio.gather(reduce_once(), reduce_once()), 20)
+        async with models.async_session_factory() as session:
+            rows = (await session.scalars(select(models.DpWindow).where(models.DpWindow.site_id == site_id))).all()
+            assert len(rows) == 1
+            assert (rows[0].value, rows[0].variance, rows[0].publication_mechanism) == (2, 0, "observed-v1")
+            marks = (await session.scalars(select(models.ReducerWatermark).where(models.ReducerWatermark.site_id == site_id))).all()
+            assert len(marks) == 1 and marks[0].publication_mechanism == "observed-v1"
+            plan = await session.get(models.SitePlan, site_id)
+            plan.plan = "free"
+            plan.stripe_subscription_id = None
+            await session.commit()
+        await reduce_once()
+        async with models.async_session_factory() as session:
+            row = await session.scalar(select(models.DpWindow).where(models.DpWindow.site_id == site_id))
+            assert (row.value, row.plan, row.publication_mechanism) == (2, "standard", "observed-v1")
+    asyncio.run(check())
+
+
+def test_publication_migration_cannot_drop_active_observed_policy(migrated_database):
+    async def seed():
+        async with models.async_session_factory() as session:
+            session.add(models.ReducerWatermark(
+                site_id="pg-publication-downgrade", plan="standard", day=dt.date(2026, 12, 2),
+                reducer_version="rollups-v1", status="success", publication_mechanism="observed-v1",
+                raw_report_count=1, dp_window_count=1, breakdown_rollup_count=1,
+                reduced_at=dt.datetime(2026, 12, 2, tzinfo=dt.timezone.utc),
+            ))
+            await session.commit()
+
+    asyncio.run(seed())
+    with pytest.raises(RuntimeError, match="Cannot remove publication methods"):
+        command.downgrade(migrated_database, "2026_10_24_reporting_timezone")
+
+    async def check():
+        async with models.async_engine.connect() as conn:
+            assert await conn.scalar(text("SELECT version_num FROM alembic_version")) == "2026_12_02_publication_method"
+            assert await conn.scalar(text("SELECT count(*) FROM reducer_watermarks WHERE publication_mechanism='observed-v1'")) > 0
     asyncio.run(check())

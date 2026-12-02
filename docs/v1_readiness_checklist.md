@@ -1,5 +1,9 @@
 # V1 Readiness Checklist (Reviewed October 22, 2026)
 
+For the revised product direction and execution order, use the [commercial readiness plan, revised December 1](commercial_readiness_plan.md). It includes forecast-quality and customer-validation acceptance checks. The entries below are historical implementation/verification notes, not the current Standard DP or LDP product roadmap.
+
+Latest production pass: [observed reporting / frozen DP release](release_2026_12_02.md), deployed December 2. The migration and matching API/worker passed readiness, production reduction, forecast refresh, sampled retained-history checks, and ops email delivery. A production-copy restore and migration rehearsal also passed. New Solo/Standard publications use the observed policy; already-published days keep their method. Verification of the first new whole-day observed watermark remains pending the next previously unpublished reporting day. See the release record for scope and remaining limits.
+
 Implementation status is not deployment evidence. October 21 changes remain local; Railway is available again and the owner will perform deployment. Local tests were rerun October 22, including PostgreSQL 17. See [the release runbook](release_2026_10_21.md) for rollout order, read-only preflight evidence, and remaining verification. Older production checkmarks below are historical observations, not verification of this release.
 
 ## October 21 Code Pass

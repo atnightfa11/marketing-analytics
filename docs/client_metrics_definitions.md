@@ -14,8 +14,8 @@ This document defines how API/dashboard metrics are calculated for all plan tier
 - `pageviews`: sum of reduced `pageviews` windows.
 - `sessions`:
   - Solo/internal `free`: rolling visits split after `SESSION_WINDOW_MINUTES` of inactivity, using the same daily server-derived identity as Standard, without aggregate DP noise.
-  - Standard: rolling visits split after `SESSION_WINDOW_MINUTES` of inactivity. Events are joined during short-lived processing with a daily server-derived `standard-id-v3` HMAC, rolled into daily aggregate buckets, then central-DP Laplace noise is added at aggregate publish time.
-  - Pro: reduced LDP estimate from `sessions` randomized-response reports.
+  - Standard: the same rolling visits and daily server-derived `standard-id-v3` HMAC as Solo. New publications use observed counts without added DP noise. Historical Standard days retain their original publication method; see the transition below.
+  - Pro: frozen, disabled LDP estimate path from `sessions` randomized-response reports; not a launch offering.
 - `uniques` / dashboard `Visitors`: reduced estimate from daily presence events. Solo and Standard use a daily `standard-id-v3` HMAC for dedupe. The HMAC input includes site/reporting-day, request IP prefix, full User-Agent, and a browser/edge timezone hint when available. Raw IP and raw User-Agent are used transiently and are not persisted. Multi-day visitor totals sum daily visitors, not deduplicated people over the entire range.
 - `conversions`: sum of reduced `conversions` events.
 - `conversion_rate`: sessions containing at least one accepted `conversions` event divided by observed sessions in the same reporting windows. The API returns a fraction (0.10 = 10%), not conversions per session. See the coverage rules below.
@@ -35,13 +35,28 @@ For Solo and Standard, every existing conversion type qualifies, including expli
 
 - A visit with three form submissions and one telephone click contributes four conversion events but **one converted session**. Overall converted sessions are deduplicated across conversion types, not summed from type-level counts.
 - Session boundaries use the existing daily identity and `SESSION_WINDOW_MINUTES` inactivity timeout (30 minutes by default). The client event timestamp is used where available, with server receipt time as the legacy fallback. Returning after the inactivity timeout is another session.
-- The reducer persists two matched daily counts in `dp_windows`: `observed_sessions` and `converted_sessions`. They contain no visitor/session identifiers and survive raw purge. Both are observed counts without DP noise; the rate does not divide by Standard's separately noised displayed sessions. Existing conversion-event totals and their publication behavior are unchanged.
+- The reducer persists two matched daily counts in `dp_windows`: `observed_sessions` and `converted_sessions`. They contain no visitor/session identifiers and survive raw purge. Both are observed counts without DP noise; the rate never divides by a legacy noised session KPI. Conversion counts still count events, not converted sessions; new Standard publications no longer add noise to those event totals.
 - The period rate is `sum(converted_sessions) / sum(observed_sessions)`, not an average of daily percentages. A fully measured period with sessions but no conversions has a rate of zero. A period with no sessions has no rate.
 - Missing session identities, aggregate-only imports, and old windows without both counters make the period's rate unavailable. `/api/metrics` omits `conversion_rate` rather than treating missing evidence as zero or silently reporting only the covered days. Existing counts remain available. Purged event totals alone cannot reconstruct converted sessions.
 - `/api/metrics` supports `metrics=conversion_rate` on its own. Date-only `start`/`end` bounds include both named reporting dates; explicit datetime bounds select fully contained windows. The internal counter names are not added to its metric list.
 - Insights use the same counts and require complete conversion-rate coverage in both periods before describing a change in session conversion rate. Their significance/volume checks remain separate from reporting an observed rate.
 
-Rollout: deploy the API and worker together. No Alembic migration or SDK change is required. New reductions write the counters; an explicit reducer rerun can populate retained, complete raw days. Do not rebuild already-purged days, infer converted sessions from imported event totals, or remove purge safeguards to backfill. The LDP/Pro path and visitor-based conversion rates are unchanged and do not gain this metric.
+The earlier conversion-rate correction needed no migration or SDK change. The subsequent publication-method transition below requires a migration and matching API/worker deployment. New reductions write the counters; an explicit reducer rerun can populate retained, complete raw days. Do not rebuild already-purged days, infer converted sessions from imported event totals, or remove purge safeguards to backfill. The LDP/Pro path and visitor-based conversion rates are unchanged and do not gain this metric.
+
+## Observed reporting and frozen DP
+
+After the publication-method release is deployed, first publication under the new reducer is the effective boundary for each site/reporting day. A day already published by an older worker is not silently converted, even when its raw rows are still retained. The reducer pins the method transactionally in `reducer_watermarks.publication_mechanism` and records each window's method in `dp_windows.publication_mechanism`.
+
+- `observed-v1`: new Solo/Standard reporting. Accepted counts and revenue sums use existing deduplication and metric definitions, without Laplace noise, noise-specific session clipping, or traffic-count projection. An explicitly observed zero is published; an absent day is not invented as zero.
+- `standard-dp-v1`: selected historical Standard KPI windows. The frozen implementation remains available for replaying complete retained days under their original method. Historical values are not de-noised. Keep the original epsilon/noise-secret settings for consistent replay.
+- `legacy-observed-v1`: historical unnoised windows with the previous uncertainty metadata, including Solo and engagement counters. The migration preserves all values and interval bounds.
+- `pro-ldp-v1`: the frozen LDP path, still disabled for public ingestion by default.
+
+New observed windows have variance zero and equal interval endpoints: these fields describe added publication noise, not perfect measurement, a guarantee that every browser event arrived, or population-estimation confidence. Forecast prediction intervals remain separate and unchanged. Session conversion counters are observed even on legacy DP days; the whole dashboard must not be described as differentially private.
+
+`/api/aggregate` returns `publication_mechanism` on each window. `/api/metrics` returns the contributing `publication_mechanisms` for each metric, including mixed-history ranges. Solo/Standard metrics are no longer hidden by SNR/value thresholds or capped against pageviews. Pro thresholds and forecast/insight statistical gates remain. Supported segment/hostname aggregates are unnoised and do not acquire synthetic count variance.
+
+There is no new environment flag or SDK installation requirement. Future DP work must deliberately introduce a new publication policy, not reuse billing changes or mutate existing method pins. Deployment and rollback restrictions: [publication-method release](release_2026_12_02.md).
 
 ## GA4 comparison reference
 
@@ -66,7 +81,7 @@ Expected investigation checklist for large aggregate gaps:
 4. Check whether consent, ad blockers, tag managers, or CSP rules affect one script but not the other.
 5. Confirm conversion/revenue events are configured on the same user actions.
 6. Check bot filtering and data-center traffic differences.
-7. For Standard, account for aggregate noise, daily publishing, and metric definition differences.
+7. Account for daily publishing and metric definition differences. Standard noise is relevant only to historical `standard-dp-v1` publications, not new `observed-v1` counts.
 
 Primary GA4 reference: [Google Analytics dimensions and metrics](https://support.google.com/analytics/answer/9143382).
 
@@ -110,7 +125,7 @@ Current caveats:
   - minimum selected range: 7 days
   - `day_type=weekday` and `day_type=weekend` filter rows before aggregation.
 - Low-dimensional breakdown rows are not hidden behind k-threshold suppression gates.
-- Pro plan currently returns empty dimension rows (aggregate totals only). v2 target: local-DP sparse histograms with top-N + "Insufficient data for privacy" gating.
+- The frozen Pro path returns empty dimension rows (aggregate totals only). It is not a supported launch tier or a commitment to dimension-level LDP.
 
 ## Segment filters
 
@@ -126,15 +141,15 @@ Quality notes:
 
 - Pro/LDP metrics publish only after minimum volume and SNR checks in reducers/routes.
 - Solo and Standard retain aggregate history while subscribed; neither has a 12-month read cutoff. Queries still have bounded date ranges. Raw processing retention is separate and unchanged.
-- Standard aggregate windows publish daily. Independently noised Pageviews, Sessions, and Visitors are projected onto the valid order `Pageviews >= Sessions >= Visitors`; deterministic post-processing preserves the central-DP guarantee while avoiding impossible-looking output on small sites.
+- Standard aggregate windows publish daily. New observed publications do not force a numeric ordering between traffic metrics. Noise-specific traffic projection remains only for legacy Standard replay; a discrepancy in new counts must be investigated, not cosmetically corrected.
 - Dashboard date labels preserve the date stamped on full-day aggregate windows. Shorter free/live windows are grouped into days using the site's reporting timezone.
 - From the October 24 reporting-timezone release onward, new events and daily identity rotation use the site's active reporting day. Forecasts exclude the incomplete site-local day. Historical UTC aggregates retain their existing date labels; neither a settings change nor the migration rebuckets purged history. Timezone changes take effect at a scheduled local midnight after the current reporting day; the transition day can be shorter or longer than 24 hours. The settings API exposes the active timezone and pending effective time.
 - `conversion_rate` is derived from matched observed session counts, not conversion-event totals or noised KPI values. `bounce_rate` and `visit_duration` retain their existing published-aggregate calculations.
 - Standard sessionization is replay-resistant and uses daily, server-derived `standard-id-v3` HMAC keys plus event timestamps to split visits after the configured inactivity timeout.
-- Standard differential privacy claims apply to selected KPI aggregate windows. Breakdown rows use aggregate rollups unless a future dimension-level DP mechanism is added.
+- No new Standard DP claim applies to observed reporting. Historical DP-method metadata describes selected past KPI releases only; breakdowns, segments, and matched session conversion counters are not DP outputs.
 - Forecast training uses completed daily aggregate windows only; the current partial day is excluded from training and backtest scoring.
 - Forecast fitting detects large completed-day spikes/drops and excludes those anomaly days from normal seasonality fitting. If the latest completed day is anomalous, `/api/forecast/{metric}` returns `has_anomaly=true`.
-- Forecast accuracy is based on count-domain backtesting after any model transform. The dashboard should display an accuracy percentage only when recent backtests are within a useful range; otherwise it should show a building/unstable state.
+- Forecast scoring is internal. Keep prediction intervals and truthful ready/building/stale behavior rather than adding a dashboard accuracy percentage. Matched baseline backtests and interval calibration remain acceptance work in the commercial readiness plan.
 - Dashboard notes are customer-authored annotations for business context. They do not change aggregate metrics, forecasts, or reducer output.
 
 ## Insights

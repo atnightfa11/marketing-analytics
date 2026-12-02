@@ -1038,6 +1038,195 @@ async def test_reducer_row_guard_preserves_existing_outputs(client, monkeypatch)
         assert (await session.execute(select(DpWindow.value).where(DpWindow.site_id == site_id))).scalar_one() == 42
 
 
+@pytest.fixture
+def publication_cleanup():
+    yield
+    # The existing API suite shares a session-scoped DB. These fault-injection
+    # rows must not become jobs for unrelated scheduler/catch-up tests.
+    async def cleanup():
+        from sqlalchemy import delete
+        sites = ["observed-free", "observed-standard", "legacy-dp-False", "legacy-dp-True",
+                 "small-counts-free", "small-counts-standard", "observed-purge-history", "unknown-publication"]
+        async with async_session_factory() as session:
+            for table in reversed(Base.metadata.sorted_tables):
+                if "site_id" in table.c:
+                    await session.execute(delete(table).where(table.c.site_id.in_(sites)))
+            await session.commit()
+    asyncio.run(cleanup())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("plan", ["free", "standard"])
+async def test_new_publications_are_observed_without_noise_or_count_projection(client, monkeypatch, plan, publication_cleanup):
+    from app.scheduler import nightly_reduce as reducer
+    from app.publication_mechanisms import OBSERVED_V1
+    from app.models import SiteEpsilonLog
+
+    site_id, day = f"observed-{plan}", date(2026, 12, 2)
+    start = datetime.combine(day, datetime.min.time(), timezone.utc)
+    await _set_site_plan(site_id, plan)
+    monkeypatch.setattr(reduce_settings, "RAW_REPORT_PURGE_ENABLED", False)
+    monkeypatch.setattr(reduce_settings, "MIN_REPORTS_PER_WINDOW", 100000)
+
+    def no_noise(*args, **kwargs):
+        raise AssertionError("Frozen DP must not run on new publications")
+
+    monkeypatch.setattr(reducer, "_laplace_noise", no_noise)
+    # A second observed session without a pageview must not be clipped to one.
+    events = [("pageviews", "a"), ("sessions", "a"), ("uniques", "a"),
+              ("conversions", "a"), ("conversions", "a"), ("revenue", "a"), ("sessions", "b")]
+    for kind, identity in events:
+        await _insert_raw_report(site_id=site_id, kind=kind, day=day, server_received_at=start,
+                                 payload={"url": "/", "value": 0, "conversion_type": "form_submit",
+                                          "_visitor_day_hmac": identity, "_hostname": "example.test"})
+
+    async with async_session_factory() as session:
+        await reduce_reports(session, start_day=day, end_day=day, site_id=site_id)
+        rows = (await session.execute(select(DpWindow).where(DpWindow.site_id == site_id))).scalars().all()
+        by_metric = {row.metric: row for row in rows}
+        for metric, expected in {"pageviews": 1, "sessions": 2, "uniques": 1, "conversions": 2,
+                                 "revenue": 0, "observed_sessions": 2, "converted_sessions": 1}.items():
+            row = by_metric[metric]
+            assert row.value == expected
+            assert row.variance == 0
+            assert row.ci80_low == row.ci80_high == row.ci95_low == row.ci95_high == expected
+            assert row.publication_mechanism == OBSERVED_V1
+        assert (await session.scalar(select(ReducerWatermark).where(
+            ReducerWatermark.site_id == site_id))).publication_mechanism == OBSERVED_V1
+        assert await session.scalar(select(SiteEpsilonLog).where(SiteEpsilonLog.site_id == site_id)) is None
+        snapshot = {row.metric: row.value for row in rows}
+
+    # Neither billing changes nor old epsilon configuration can re-noise a day.
+    await _set_site_plan(site_id, "free" if plan == "standard" else "standard")
+    monkeypatch.setattr(reduce_settings, "AGGREGATE_DP_EPSILON", 0.0001)
+    async with async_session_factory() as session:
+        await reduce_reports(session, start_day=day, end_day=day, site_id=site_id)
+        rows = (await session.execute(select(DpWindow).where(DpWindow.site_id == site_id))).scalars().all()
+        assert {row.metric: row.value for row in rows} == snapshot
+        assert all(row.plan == plan and row.publication_mechanism == OBSERVED_V1 for row in rows)
+
+    params = {"site_id": site_id, "start": str(day), "end": str(day)}
+    response = client.get("/api/metrics", params=params)
+    assert response.status_code == 200
+    metrics = {row["metric"]: row for row in response.json()["metrics"]}
+    assert metrics["pageviews"]["value"] == 1
+    assert metrics["sessions"]["value"] == 2
+    assert metrics["revenue"]["value"] == 0
+    assert metrics["conversion_rate"]["value"] == 0.5
+    assert metrics["pageviews"]["publication_mechanisms"] == [OBSERVED_V1]
+    response = client.get("/api/aggregate", params={**params, "metric": "pageviews"})
+    assert response.status_code == 200
+    assert response.json()["windows"][0]["publication_mechanism"] == OBSERVED_V1
+    assert response.json()["windows"][0]["variance"] == 0
+    response = client.get("/api/aggregate/segments", params={**params, "metric": "pageviews", "filter": "hostname:example.test"})
+    assert response.status_code == 200
+    assert response.json()["windows"][0]["variance"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_watermark", [False, True])
+async def test_frozen_standard_dp_remains_for_legacy_replay(client, monkeypatch, has_watermark, publication_cleanup):
+    from app.scheduler import nightly_reduce as reducer
+    from app.publication_mechanisms import STANDARD_DP_V1
+    from app.models import SiteEpsilonLog
+
+    site_id, day = f"legacy-dp-{has_watermark}", date(2026, 12, 1)
+    start = datetime.combine(day, datetime.min.time(), timezone.utc)
+    # Billing no longer selects the publication policy, even without a watermark.
+    await _set_site_plan(site_id, "free")
+    await _insert_dp_window(site_id=site_id, plan="standard", metric="pageviews", value=3, window_start=start)
+    if has_watermark:
+        async with async_session_factory() as session:
+            session.add(ReducerWatermark(site_id=site_id, plan="standard", day=day,
+                                         reducer_version=REDUCER_VERSION, status="success", reduced_at=start,
+                                         raw_report_count=1, dp_window_count=1, breakdown_rollup_count=1))
+            await session.commit()
+    await _insert_raw_report(site_id=site_id, kind="pageviews", day=day, server_received_at=start, payload={"url": "/"})
+    monkeypatch.setattr(reduce_settings, "RAW_REPORT_PURGE_ENABLED", False)
+    monkeypatch.setattr(reduce_settings, "AGGREGATE_DP_EPSILON", 1)
+    calls = []
+
+    def legacy_noise(*args):
+        calls.append(args)
+        return 2
+
+    monkeypatch.setattr(reducer, "_laplace_noise", legacy_noise)
+    async with async_session_factory() as session:
+        for _ in range(2):
+            await reduce_reports(session, start_day=day, end_day=day, site_id=site_id)
+            row = await session.scalar(select(DpWindow).where(DpWindow.site_id == site_id))
+            assert (row.value, row.variance, row.plan, row.publication_mechanism) == (3, 2, "standard", STANDARD_DP_V1)
+        watermark = await session.scalar(select(ReducerWatermark).where(ReducerWatermark.site_id == site_id))
+        assert watermark.publication_mechanism == STANDARD_DP_V1
+        assert await session.scalar(select(SiteEpsilonLog).where(SiteEpsilonLog.site_id == site_id)) is not None
+    assert len(calls) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("plan", ["free", "standard"])
+async def test_low_and_zero_historical_counts_are_not_suppressed(client, plan, publication_cleanup):
+    site_id = f"small-counts-{plan}"
+    await _set_site_plan(site_id, plan)
+    start = datetime(2026, 11, 30, tzinfo=timezone.utc)
+    for metric, value in (("pageviews", 0), ("sessions", 1), ("conversions", 0)):
+        await _insert_dp_window(site_id=site_id, plan=plan, metric=metric, value=value, variance=100, window_start=start)
+    response = client.get("/api/metrics", params={"site_id": site_id})
+    assert response.status_code == 200
+    assert {row["metric"]: row["value"] for row in response.json()["metrics"]} == {
+        "pageviews": 0, "sessions": 1, "conversions": 0,
+    }
+
+
+@pytest.mark.asyncio
+async def test_observed_purge_and_legacy_history_preserve_publication_methods(client, monkeypatch, publication_cleanup):
+    from app.publication_mechanisms import OBSERVED_V1, STANDARD_DP_V1
+
+    site_id = "observed-purge-history"
+    old, new = date(2026, 11, 30), date(2026, 12, 1)
+    await _set_site_plan(site_id, "standard")
+    await _insert_dp_window(site_id=site_id, plan="standard", metric="pageviews", value=12.345,
+                            variance=2, window_start=datetime(2026, 11, 30, tzinfo=timezone.utc))
+    await _insert_raw_report(site_id=site_id, kind="pageviews", day=new,
+                             server_received_at=datetime(2026, 12, 1, tzinfo=timezone.utc), payload={"url": "/"})
+    monkeypatch.setattr(reduce_settings, "RAW_REPORT_PURGE_ENABLED", True)
+    monkeypatch.setattr(reduce_settings, "RAW_REPORT_RETENTION_HOURS", 0)
+    async with async_session_factory() as session:
+        await reduce_reports(session, start_day=old, end_day=new, site_id=site_id)
+        assert (await session.execute(select(RawReport).where(RawReport.site_id == site_id))).scalars().all() == []
+        watermark = await session.scalar(select(ReducerWatermark).where(ReducerWatermark.site_id == site_id))
+        assert watermark.raw_purged_at and watermark.publication_mechanism == OBSERVED_V1
+        await reduce_reports(session, start_day=old, end_day=new, site_id=site_id)
+    response = client.get("/api/aggregate", params={"site_id": site_id, "metric": "pageviews", "start": str(old), "end": str(new)})
+    assert response.status_code == 200
+    rows = response.json()["windows"]
+    assert [row["value"] for row in rows] == [12.345, 1]
+    assert [row["publication_mechanism"] for row in rows] == [STANDARD_DP_V1, OBSERVED_V1]
+    response = client.get("/api/metrics", params={"site_id": site_id})
+    metric = next(row for row in response.json()["metrics"] if row["metric"] == "pageviews")
+    assert metric["value"] == 13.345
+    assert metric["variance"] == 2
+    assert metric["publication_mechanisms"] == [OBSERVED_V1, STANDARD_DP_V1]
+
+
+@pytest.mark.asyncio
+async def test_unknown_publication_method_preserves_outputs(client, monkeypatch, publication_cleanup):
+    site_id, day = "unknown-publication", date(2026, 12, 1)
+    start = datetime.combine(day, datetime.min.time(), timezone.utc)
+    await _set_site_plan(site_id, "standard")
+    await _insert_dp_window(site_id=site_id, plan="standard", metric="pageviews", value=42, window_start=start)
+    await _insert_raw_report(site_id=site_id, kind="pageviews", day=day, server_received_at=start, payload={"url": "/"})
+    monkeypatch.setattr(reduce_settings, "RAW_REPORT_PURGE_ENABLED", False)
+    async with async_session_factory() as session:
+        row = await session.scalar(select(DpWindow).where(DpWindow.site_id == site_id))
+        row.publication_mechanism = "future-method"
+        await session.commit()
+        with pytest.raises(RuntimeError, match="Unknown publication"):
+            await reduce_reports(session, start_day=day, end_day=day, site_id=site_id)
+        row = await session.scalar(select(DpWindow).where(DpWindow.site_id == site_id))
+        assert row.value == 42
+        assert row.publication_mechanism == "future-method"
+
+
 async def _prepare_database() -> None:
     assert not IS_POSTGRES, "Tests expect sqlite database"
     if TEST_DB_PATH.exists():
@@ -4987,7 +5176,7 @@ async def test_session_conversion_rate_dedupes_visits_and_survives_purge(client,
         assert repeated == first
         assert first["observed_sessions"] == 4
         assert first["converted_sessions"] == 2
-        assert first["conversions"] == (6 if plan == "free" else 8)
+        assert first["conversions"] == 6
 
     response = client.get("/api/metrics", params={"site_id": site_id})
     assert response.status_code == 200, response.text

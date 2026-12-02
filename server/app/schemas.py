@@ -381,6 +381,7 @@ class MetricStatistic(BaseModel):
     ci80: ConfidenceInterval
     ci95: ConfidenceInterval
     has_anomaly: bool = False
+    publication_mechanisms: list[str] = Field(default_factory=list)
 
 
 class MetricsResponse(BaseModel):
@@ -416,6 +417,7 @@ class WindowAggregate(BaseModel):
     variance: float
     ci80: ConfidenceInterval
     ci95: ConfidenceInterval
+    publication_mechanism: str | None = None
 
 
 class AggregateResponse(BaseModel):

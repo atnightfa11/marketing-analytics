@@ -11,6 +11,7 @@ from ..config import get_settings
 from ..dashboard_auth import require_dashboard_auth
 from ..dependencies import get_site_plan, require_site_access
 from ..report_history import published_plan_clause
+from ..publication_mechanisms import OBSERVED_V1, window_publication_mechanism
 from ..reporting_time import site_today
 from ..entitlements import enforce_aggregate_retention
 from ..hostnames import hostname_from_payload, normalize_hostname
@@ -95,7 +96,7 @@ def _payload_matches_hostname(payload: dict, hostname_filter: str) -> bool:
 
 def _window_from_rollup(day: dt.date, metric: str, value: float) -> WindowAggregate:
     value = max(0.0, value)
-    variance = max(1.0, value)
+    variance = 0.0
     se = standard_error(variance)
     ci80_low, ci80_high = confidence_interval(value, se, 1.2816)
     ci95_low, ci95_high = confidence_interval(value, se, 1.9599)
@@ -104,6 +105,7 @@ def _window_from_rollup(day: dt.date, metric: str, value: float) -> WindowAggreg
         window_start=window_start,
         window_end=window_start + dt.timedelta(days=1),
         value=value,
+        publication_mechanism=OBSERVED_V1,
         variance=variance,
         ci80={"low": max(0.0, ci80_low), "high": max(0.0, ci80_high)},
         ci95={"low": max(0.0, ci95_low), "high": max(0.0, ci95_high)},
@@ -255,7 +257,7 @@ async def _aggregate_free_hostname(
         value = sum(_raw_report_value(item) for item in items)
         if value <= 0:
             continue
-        variance = max(1.0, value)
+        variance = 0.0
         se = standard_error(variance)
         ci80_low, ci80_high = confidence_interval(value, se, 1.2816)
         ci95_low, ci95_high = confidence_interval(value, se, 1.9599)
@@ -269,6 +271,7 @@ async def _aggregate_free_hostname(
                 window_start=window_start,
                 window_end=window_end,
                 value=value,
+                publication_mechanism=OBSERVED_V1,
                 variance=variance,
                 ci80={"low": max(0.0, ci80_low), "high": max(0.0, ci80_high)},
                 ci95={"low": max(0.0, ci95_low), "high": max(0.0, ci95_high)},
@@ -395,7 +398,7 @@ async def _aggregate_hostname_rollups(
     windows: list[WindowAggregate] = []
     for rollup in sorted(rollups, key=lambda row: row.day):
         value = max(0.0, rollup.value)
-        variance = max(1.0, value)
+        variance = 0.0
         se = standard_error(variance)
         ci80_low, ci80_high = confidence_interval(value, se, 1.2816)
         ci95_low, ci95_high = confidence_interval(value, se, 1.9599)
@@ -405,6 +408,7 @@ async def _aggregate_hostname_rollups(
                 window_start=window_start,
                 window_end=window_start + dt.timedelta(days=1),
                 value=value,
+                publication_mechanism=OBSERVED_V1,
                 variance=variance,
                 ci80={"low": max(0.0, ci80_low), "high": max(0.0, ci80_high)},
                 ci95={"low": max(0.0, ci95_low), "high": max(0.0, ci95_high)},
@@ -487,6 +491,7 @@ async def aggregate(
             window_start=row.window_start,
             window_end=row.window_end,
             value=row.value,
+            publication_mechanism=window_publication_mechanism(row),
             variance=row.variance,
             ci80={"low": row.ci80_low, "high": row.ci80_high},
             ci95={"low": row.ci95_low, "high": row.ci95_high},

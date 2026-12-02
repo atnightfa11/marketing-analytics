@@ -37,6 +37,17 @@ from ..models import (
     SiteEpsilonLog,
 )
 from ..segment_rollups import aggregate_reports_for_segments
+from ..publication_mechanisms import (
+    ENGAGEMENT_METRICS,
+    LEGACY_OBSERVED_V1,
+    OBSERVED_SESSION_METRICS,
+    OBSERVED_V1,
+    PRO_LDP_V1,
+    PUBLICATION_MECHANISMS,
+    STANDARD_DP_V1,
+    legacy_publication_mechanism,
+    window_publication_mechanism,
+)
 
 settings = get_settings()
 REDUCER_VERSION = "rollups-v1"
@@ -262,6 +273,7 @@ async def _upsert_window(
     window_end: dt.datetime,
     value: float,
     variance: float,
+    publication_mechanism: str,
 ) -> None:
     se = standard_error(variance)
     ci80 = confidence_interval(value, se, 1.2816)
@@ -277,6 +289,7 @@ async def _upsert_window(
         )
     ).scalar_one_or_none()
     if existing:
+        existing.publication_mechanism = publication_mechanism
         existing.window_end = window_end
         existing.value = max(0.0, value)
         existing.variance = max(0.0, variance)
@@ -290,6 +303,7 @@ async def _upsert_window(
         DpWindow(
             site_id=site_id,
             plan=plan,
+            publication_mechanism=publication_mechanism,
             window_start=window_start,
             window_end=window_end,
             metric=metric,
@@ -479,6 +493,7 @@ async def _mark_reducer_success(
     dp_window_count: int,
     breakdown_rollup_count: int,
     reduced_at: dt.datetime,
+    publication_mechanism: str,
 ) -> None:
     existing = (
         await session.execute(
@@ -491,6 +506,7 @@ async def _mark_reducer_success(
         )
     ).scalar_one_or_none()
     if existing:
+        existing.publication_mechanism = publication_mechanism
         existing.status = "success"
         existing.raw_report_count = raw_report_count
         existing.dp_window_count = dp_window_count
@@ -506,6 +522,7 @@ async def _mark_reducer_success(
             plan=plan,
             day=day,
             reducer_version=REDUCER_VERSION,
+            publication_mechanism=publication_mechanism,
             status="success",
             raw_report_count=raw_report_count,
             dp_window_count=dp_window_count,
@@ -662,13 +679,36 @@ async def _reduce_site_day(
     noise_secret = settings.AGGREGATE_DP_NOISE_SECRET or settings.SESSION_HMAC_SECRET
     site_record = await session.get(DashboardSite, site_id)
     from ..dependencies import get_site_plan
-    published_plan = await session.scalar(
-        select(ReducerWatermark.plan).where(
+    publication = await session.scalar(
+        select(ReducerWatermark).where(
             ReducerWatermark.site_id == site_id, ReducerWatermark.day == day,
             ReducerWatermark.status == "success",
         ).order_by(ReducerWatermark.reduced_at.desc(), ReducerWatermark.id.desc()).limit(1)
     )
-    plan_map = {site_id: published_plan or await get_site_plan(site_id, session)}
+    if publication:
+        plan = publication.plan
+        mechanism = publication.publication_mechanism or legacy_publication_mechanism(plan)
+    else:
+        # Some retained history predates watermarks. Preserve that day's plan
+        # and method before deleting/rebuilding any windows.
+        legacy_window = await session.scalar(select(DpWindow).where(
+            DpWindow.site_id == site_id,
+            DpWindow.window_start >= _day_start(day),
+            DpWindow.window_start < _day_start(day + dt.timedelta(days=1)),
+            DpWindow.metric.not_in(OBSERVED_SESSION_METRICS | ENGAGEMENT_METRICS),
+        ).order_by(DpWindow.published_at.desc(), DpWindow.plan.desc(), DpWindow.id.desc()).limit(1))
+        if legacy_window:
+            plan = legacy_window.plan
+            mechanism = window_publication_mechanism(legacy_window)
+        else:
+            plan = await get_site_plan(site_id, session)
+            mechanism = PRO_LDP_V1 if plan == "pro" else OBSERVED_V1
+    if mechanism not in PUBLICATION_MECHANISMS:
+        raise RuntimeError("Unknown publication mechanism; outputs preserved")
+    plan_map = {site_id: plan}
+    # DP stays executable for historical replay only. New Solo/Standard days
+    # are observed; billing changes cannot choose or reset the mechanism.
+    legacy_standard_dp = mechanism == STANDARD_DP_V1
     site_timezones = {site_id: site_record.timezone if site_record else "UTC"}
 
     # Solo/internal free + Standard raw path
@@ -700,7 +740,7 @@ async def _reduce_site_day(
                 DpWindow.plan == plan,
                 DpWindow.window_start >= _day_start(start),
                 DpWindow.window_start < _day_start(end + dt.timedelta(days=1)),
-            )
+            ).execution_options(synchronize_session="fetch")
         )
         await session.execute(
             delete(SegmentRollup).where(
@@ -741,7 +781,7 @@ async def _reduce_site_day(
                 deduped_unique_markers.add(marker)
         window_start = _day_start(report.day)
         raw_buckets[(report.site_id, report.kind, window_start)].append(report)
-        if plan == "standard":
+        if legacy_standard_dp:
             epsilon_totals[(report.site_id, report.day)] += min(
                 settings.AGGREGATE_DP_EPSILON, max(0.0, report.epsilon_used)
             )
@@ -756,9 +796,9 @@ async def _reduce_site_day(
             base_value, _ = session_counts_by_site_day[(site_id, plan, window_start.date())]
         else:
             base_value = sum(_raw_report_value(item) for item in items)
-        if base_value <= 0:
+        if base_value <= 0 and mechanism != OBSERVED_V1:
             continue
-        if plan == "standard":
+        if legacy_standard_dp:
             scale = _laplace_scale(settings.AGGREGATE_DP_EPSILON)
             noise = _laplace_noise(scale, site_id, metric, window_start, noise_secret)
             value = max(0.0, base_value + noise)
@@ -772,7 +812,7 @@ async def _reduce_site_day(
             variance = _laplace_variance(scale)
         else:
             value = base_value
-            variance = max(1.0, base_value)
+            variance = 0.0 if mechanism == OBSERVED_V1 else max(1.0, base_value)
 
         await _upsert_window(
             session,
@@ -783,10 +823,11 @@ async def _reduce_site_day(
             window_end=window_end,
             value=value,
             variance=variance,
+            publication_mechanism=mechanism,
         )
 
     for site_id, plan, day in raw_reports_by_site_day:
-        if plan == "standard":
+        if legacy_standard_dp:
             await _apply_standard_traffic_consistency(session, site_id=site_id, day=day)
 
     for (site_id, plan, day), reports_for_day in raw_reports_by_site_day.items():
@@ -799,6 +840,7 @@ async def _reduce_site_day(
                     session, site_id=site_id, plan=plan, metric=metric,
                     window_start=_day_start(day), window_end=_day_start(day + dt.timedelta(days=1)),
                     value=value, variance=0.0,
+                    publication_mechanism=OBSERVED_V1,
                 )
         engagement_session_count, bounced_sessions, visit_duration_seconds = _engagement_totals(reports_for_day)
         if engagement_session_count <= 0:
@@ -813,7 +855,8 @@ async def _reduce_site_day(
             window_start=window_start,
             window_end=window_end,
             value=bounced_sessions,
-            variance=max(1.0, bounced_sessions),
+            variance=0.0 if mechanism == OBSERVED_V1 else max(1.0, bounced_sessions),
+            publication_mechanism=OBSERVED_V1 if mechanism == OBSERVED_V1 else LEGACY_OBSERVED_V1,
         )
         await _upsert_window(
             session,
@@ -823,7 +866,8 @@ async def _reduce_site_day(
             window_start=window_start,
             window_end=window_end,
             value=visit_duration_seconds,
-            variance=max(1.0, visit_duration_seconds),
+            variance=0.0 if mechanism == OBSERVED_V1 else max(1.0, visit_duration_seconds),
+            publication_mechanism=OBSERVED_V1 if mechanism == OBSERVED_V1 else LEGACY_OBSERVED_V1,
         )
 
     breakdown_counts_by_site_day: dict[tuple[str, str, dt.date], int] = defaultdict(int)
@@ -885,6 +929,7 @@ async def _reduce_site_day(
             window_end=window_end,
             value=estimate,
             variance=variance,
+            publication_mechanism=PRO_LDP_V1,
         )
 
     for (site_id, day), epsilon_total in epsilon_totals.items():
@@ -912,6 +957,7 @@ async def _reduce_site_day(
             dp_window_count=await _count_dp_windows_for_day(session, site_id=site_id, plan=plan, day=day),
             breakdown_rollup_count=breakdown_counts_by_site_day.get((site_id, plan, day), 0),
             reduced_at=reduced_at,
+            publication_mechanism=mechanism,
         )
 
     return len(raw_reports) + len(ldp_reports), segment_count

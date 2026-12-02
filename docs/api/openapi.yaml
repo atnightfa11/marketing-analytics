@@ -4537,6 +4537,11 @@
       },
       "MetricStatistic": {
         "properties": {
+          "publication_mechanisms": {
+            "items": {"type": "string"},
+            "type": "array",
+            "title": "Publication Mechanisms"
+          },
           "metric": {
             "type": "string",
             "title": "Metric"
@@ -5800,6 +5805,11 @@
       },
       "WindowAggregate": {
         "properties": {
+          "publication_mechanism": {
+            "anyOf": [{"type": "string"}, {"type": "null"}],
+            "default": null,
+            "title": "Publication Mechanism"
+          },
           "window_start": {
             "type": "string",
             "format": "date-time",
