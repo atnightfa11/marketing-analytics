@@ -2,6 +2,8 @@
 
 ## Backup requirement
 
+See [Launch Operating Decisions](launch_operating_decisions.md) for the proposed independent storage, retention, recovery targets, owner authorization, and the limits of the legacy backup script. Nothing in this runbook means those services have been provisioned.
+
 After `raw_reports` purge, aggregate tables are the durable customer history. Losing `dp_windows` or `breakdown_rollups` means losing customer analytics history, even if privacy-sensitive raw processing rows are gone.
 
 For launch, keep Postgres on Railway unless there is a separate reliability or compliance reason to move. The required work is:
@@ -45,7 +47,7 @@ pg_restore --no-owner --dbname=restore_test backup_YYYY-MM-DD.dump
 Validate:
 
 1. `alembic_version` table exists.
-2. Compare `dp_windows`, `breakdown_rollups`, `segment_rollups`, `reducer_watermarks`, `forecasts`, `historical_import_batches`, `dashboard_notes`, `site_goals`, `dashboard_users`, access and billing records against counts captured at backup time. Include `site_provisioning` for this release.
+2. Compare `dp_windows`, `breakdown_rollups`, `segment_rollups`, `reducer_watermarks`, `forecasts`, `historical_import_batches`, `dashboard_notes`, `site_goals`, `dashboard_users`, access and billing records against counts captured at backup time. Include `site_provisioning` and, after its migration, `forecast_refreshes`.
 3. Compare per-site/day/metric aggregate totals for sampled recent and old dates against backup-time totals. Verify chart reads and site authorization with staging-only credentials.
 4. Record backup identifier, timestamp, restore duration, counts/totals checked, and exceptions. Confirm recovery-point and recovery-time expectations rather than assuming that the existence of a backup proves recoverability.
 5. Delete the temporary restore and copies according to the backup policy. Treat backup files as sensitive: they include password hashes, credentials, and possibly already-purged processing material. Never commit them or attach them to tickets.

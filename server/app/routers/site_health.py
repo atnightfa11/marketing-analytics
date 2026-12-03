@@ -8,8 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..dashboard_auth import require_dashboard_auth
 from ..dependencies import get_site_plan, require_site_access
-from ..forecast_freshness import forecast_is_fresh
-from ..forecast_status import latest_forecasts_by_metric
+from ..forecast_status import forecast_state, latest_forecasts_by_metric, refreshes_by_metric
 from ..report_history import published_plan_clause
 from ..models import DpWindow, RawReport, ReducerWatermark, SiteApiKey, get_session
 from ..schemas import SiteHealthCheck, SiteHealthResponse
@@ -101,10 +100,11 @@ async def get_site_health(
     latest_forecasts = await latest_forecasts_by_metric(
         session, site_id, plan, FORECAST_HEALTH_METRICS
     )
+    refreshes = await refreshes_by_metric(session, site_id, plan)
+    forecast_states = {metric: forecast_state(latest_forecasts.get(metric), refreshes.get(metric), now)
+                       for metric in FORECAST_HEALTH_METRICS}
     forecast_metrics_ready = sorted(
-        metric
-        for metric, forecast in latest_forecasts.items()
-        if metric in FORECAST_HEALTH_METRICS and forecast.mape <= 0.5 and forecast_is_fresh(forecast, now)
+        metric for metric, state in forecast_states.items() if state == "ready"
     )
     forecast_metrics_building = sorted(set(FORECAST_HEALTH_METRICS) - set(forecast_metrics_ready))
 
@@ -113,7 +113,7 @@ async def get_site_health(
         _check_tracking(last_report_at, recent_reports, lookback_minutes),
         _check_reducer(latest_watermark, plan),
         _check_windows(latest_window, plan),
-        _check_forecast(forecast_metrics_ready, forecast_metrics_building),
+        _check_forecast(forecast_metrics_ready, forecast_metrics_building, forecast_states),
     ]
     overall_status = _overall_status(checks)
 
@@ -134,6 +134,7 @@ async def get_site_health(
         latest_standard_published_at=latest_window.published_at if latest_window else None,
         forecast_metrics_ready=forecast_metrics_ready,
         forecast_metrics_building=forecast_metrics_building,
+        forecast_states=forecast_states,
         checks=checks,
     )
 
@@ -226,7 +227,14 @@ def _check_windows(window: DpWindow | None, plan: str) -> SiteHealthCheck:
     )
 
 
-def _check_forecast(ready: list[str], building: list[str]) -> SiteHealthCheck:
+def _check_forecast(ready: list[str], building: list[str], states: dict[str, str]) -> SiteHealthCheck:
+    interrupted = {metric: state for metric, state in states.items() if state in {"failed", "stale", "awaiting_data"}}
+    if interrupted:
+        return SiteHealthCheck(
+            key="forecast", label="Forecast", status="warning",
+            detail="; ".join(f"{metric}: {state.replace('_', ' ')}" for metric, state in interrupted.items()),
+            action="Check completed-day reporting and the latest forecast refresh.",
+        )
     if not building:
         return SiteHealthCheck(
             key="forecast",

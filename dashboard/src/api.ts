@@ -40,7 +40,12 @@ export interface ForecastEntry {
 
 export interface ForecastResponse {
   forecast: ForecastEntry[];
-  mape: number;
+  status?: "ready" | "pending" | "insufficient_history" | "insufficient_signal" | "awaiting_data" | "stale" | "failed";
+  observed_days?: number | null;
+  missing_days?: number | null;
+  data_through?: string | null;
+  attempted_at?: string | null;
+  mape: number | null;
   has_anomaly: boolean;
   z_score: number;
   anomaly_day?: string | null;
@@ -79,6 +84,9 @@ export interface BreakdownResponse {
   metric_keys: BreakdownMetricKey[];
   totals: Partial<Record<BreakdownMetricKey, number>>;
   rows: BreakdownRow[];
+  truncated?: boolean;
+  matched_labels?: string[] | null;
+  coverage_complete?: boolean;
 }
 
 export type BreakdownDimension =
@@ -325,6 +333,7 @@ export interface SiteHealthResponse {
   latest_standard_published_at?: string | null;
   forecast_metrics_ready: string[];
   forecast_metrics_building: string[];
+  forecast_states?: Record<string, ForecastResponse["status"]>;
   checks: SiteHealthCheck[];
 }
 
@@ -474,6 +483,7 @@ export async function fetchForecast(token: string | undefined, metric: string, s
   if (response.status === 204) {
     return {
       forecast: [],
+      status: "pending",
       mape: Number.NaN,
       has_anomaly: false,
       z_score: 0,
@@ -903,12 +913,14 @@ export async function fetchBreakdown(
   end?: string,
   limit: number = 10,
   hostname?: string,
-  dayType?: TimePartingDayType
+  dayType?: TimePartingDayType,
+  labels?: string[]
 ): Promise<BreakdownResponse> {
   const resolvedSiteId = resolveActiveSiteId(siteId);
   const response = await api.get("/api/breakdown", {
     headers: authHeaders(token),
-    params: { site_id: resolvedSiteId, dimension, start, end, limit, hostname, day_type: dayType },
+    params: { site_id: resolvedSiteId, dimension, start, end, limit, hostname, day_type: dayType, label: labels },
+    paramsSerializer: { indexes: null },
   });
   return response.data;
 }

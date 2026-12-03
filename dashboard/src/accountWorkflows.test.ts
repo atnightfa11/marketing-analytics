@@ -43,4 +43,12 @@ describe("Account workflow request contracts", () => {
     expect(requests[0].method).toBe("get");
     expect(requests[0].url).toBe("/api/sites/provisioning");
   });
+
+  it("requests exact prior labels without narrowing the dimension denominator", async () => {
+    await api.fetchBreakdown("sources", undefined, "test", "2026-10-01", "2026-10-31", 50,
+      "example.test", undefined, ["Google", "A source outside the top 50"]);
+    expect(requests[0].params.label).toEqual(["Google", "A source outside the top 50"]);
+    expect(requests[0].params.hostname).toBe("example.test");
+    expect(requests[0].paramsSerializer).toMatchObject({ indexes: null });
+  });
 });

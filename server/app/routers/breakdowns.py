@@ -520,6 +520,7 @@ async def breakdown(
     end: str | None = None,
     hostname: str | None = None,
     day_type: TimePartingDayType = "all",
+    label: list[str] | None = Query(default=None, max_length=50),
     _auth_claims: dict | None = Depends(require_dashboard_auth),
     _site_access: None = Depends(require_site_access),
     plan: str = Depends(get_site_plan),
@@ -527,6 +528,9 @@ async def breakdown(
 ):
     metric_keys = BREAKDOWN_METRIC_ORDER[dimension]
     primary_metric = BREAKDOWN_PRIMARY_METRIC[dimension]
+    labels = list(dict.fromkeys(label)) if label is not None else None
+    if labels is not None and any(len(value) > 500 for value in labels):
+        raise HTTPException(status_code=400, detail="Comparison labels must be at most 500 characters")
 
     # Pro ingest currently does not retain raw per-dimension event context.
     if plan == "pro":
@@ -562,6 +566,32 @@ async def breakdown(
         end_day=end_day,
     )
     unreduced_days = all_days - reduced_days
+    # This is reporting evidence, not proof that tracking captured every visit.
+    # Aggregate-only imports and absent days cannot establish a zero breakdown.
+    covered_days = set((await session.execute(
+        select(ReducerWatermark.day).where(
+            ReducerWatermark.site_id == site_id,
+            published_plan_clause(ReducerWatermark, plan),
+            ReducerWatermark.status == "success",
+            ReducerWatermark.breakdown_rollup_count > 0,
+            ReducerWatermark.day >= start_day,
+            ReducerWatermark.day <= end_day,
+        )
+    )).scalars().all())
+    if hostname_filter:
+        host_days = set((await session.execute(select(BreakdownRollup.day).distinct().where(
+            BreakdownRollup.site_id == site_id,
+            published_plan_clause(BreakdownRollup, plan),
+            BreakdownRollup.hostname == hostname_filter,
+            BreakdownRollup.day >= start_day, BreakdownRollup.day <= end_day,
+        ))).scalars().all())
+        covered_days &= host_days
+    expected_days = {
+        day for day in all_days
+        if dimension not in TIME_PARTING_DIMENSIONS or day_type == "all"
+        or (day.weekday() < 5) == (day_type == "weekday")
+    }
+    coverage_complete = bool(expected_days) and expected_days <= covered_days
 
     buckets: defaultdict[str, dict[str, float]] = defaultdict(lambda: _blank_metric_map(metric_keys))
     rollup_buckets = await _breakdown_buckets_from_rollups(
@@ -582,6 +612,8 @@ async def breakdown(
             dimension=dimension,
             buckets=dict(buckets),
             limit=limit,
+            labels=labels,
+            coverage_complete=coverage_complete,
         )
 
     site = await session.get(DashboardSite, site_id)
@@ -608,4 +640,6 @@ async def breakdown(
         dimension=dimension,
         buckets=dict(buckets),
         limit=limit,
+        labels=labels,
+        coverage_complete=coverage_complete,
     )

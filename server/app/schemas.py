@@ -317,6 +317,7 @@ class SiteHealthCheck(BaseModel):
 
 
 class SiteHealthResponse(BaseModel):
+    forecast_states: dict[str, str] = Field(default_factory=dict)
     site_id: str
     plan: Literal["free", "standard", "pro"] = "free"
     overall_status: Literal["ok", "warning", "error"]
@@ -369,6 +370,9 @@ class BreakdownResponse(BaseModel):
     metric_keys: list[str] = Field(default_factory=list)
     totals: dict[str, float] = Field(default_factory=dict)
     rows: list[BreakdownRow]
+    truncated: bool = False
+    matched_labels: list[str] | None = None
+    coverage_complete: bool = False
 
 
 class MetricStatistic(BaseModel):
@@ -437,9 +441,14 @@ class ForecastResponse(BaseModel):
     site_id: str
     metric: str
     forecast: list[ForecastPoint]
-    mape: float
-    has_anomaly: bool
-    z_score: float
+    status: Literal["ready", "pending", "insufficient_history", "insufficient_signal", "awaiting_data", "stale", "failed"] = "ready"
+    observed_days: int | None = None
+    missing_days: int | None = None
+    data_through: dt.date | None = None
+    attempted_at: dt.datetime | None = None
+    mape: float | None = None
+    has_anomaly: bool = False
+    z_score: float = 0.0
     anomaly_day: dt.date | None = None
     anomaly_actual: float | None = None
     anomaly_expected: float | None = None

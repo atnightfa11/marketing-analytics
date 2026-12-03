@@ -20,6 +20,8 @@ This is a reporting and positioning correction, not a reason to discard the coll
 
 December 2 execution update: the bounded production preflight and observed-publication/DP-freeze implementation are recorded in the [release runbook](release_2026_12_02.md). The migration and matching API/worker release are now deployed. This includes removal of private Solo/Standard metric suppression, preserved legacy methods, local migration/concurrency tests, a production-copy restore/migration rehearsal, successful production reduction/forecast refresh, and confirmed ops email delivery. Already-published days keep their legacy method; the first whole-day observed publication awaits the next previously unpublished reporting day. This does not mark broader geography, forecast-quality, revenue-validation, native imports, or automated backup/PITR work complete.
 
+December 2 reporting-reliability update (local, not deployed): full-denominator share bars, exact-label/coverage-aware comparisons, calendar-aligned comparisons, missing-day handling, and persisted explicit forecast outcomes are implemented. See the [reporting release](release_2026_12_02_reporting_reliability.md) for tests and rollout order. These complete bounded items in Steps 2-3, not geography, all filter-scope acceptance, forecast calibration, or the full launch plan. [Owner operating decisions](launch_operating_decisions.md) separate backup authorization, recovery targets, and sandbox payment acceptance from genuine future paid-subscription evidence.
+
 ## 2. Keep The Agreed Commercial Model
 
 Use [pricing and entitlements](pricing_and_entitlements.md) as the detailed source of truth. Do not reopen pricing during this implementation pass.
@@ -131,7 +133,7 @@ Build the asynchronous foundation first, then the GA4 connector, then the Plausi
 
 These checks can be prepared while Steps 1-4 are built. Complete them before broad public launch:
 
-- Run clean-browser Solo and Standard signup, paid checkout, return, installation verification, first data, login, and password recovery. A coupon-only checkout is not proof of card charging. Confirm the marketing-site completion flow as part of the same customer journey.
+- Run clean-browser Solo and Standard signup, checkout, return, installation verification, first data, login, and password recovery in an isolated Stripe sandbox. Observe genuine live paid subscriptions separately; do not manufacture live card transactions for testing. A coupon-only checkout is not proof of card charging. Confirm the marketing-site completion flow as part of the same customer journey; follow [the payment acceptance procedure](launch_operating_decisions.md#payment-acceptance-and-participation).
 - Verify portal cancellation/payment updates, the approved extra-site charge, site limits, payment-failure grace, and retry/out-of-order webhook behavior. Use controlled test-mode scenarios for disruptive payment failures; do not deliberately interrupt real customer subscriptions. Public signup creates a new account and one site, so an existing-account cap bypass must be demonstrated before adding another gate.
 - Keep the capacity-increase flow operationally explicit: request, customer approval of recurring price/effective date, Stripe update, webhook reconciliation. Validate the existing manual workflow instead of silently turning it into metered billing.
 - Preserve strict dashboard origin checks and credential-less ingest CORS. Close any cookie-authenticated mutation gaps, including the missing-Origin policy and necessary server-to-server exceptions. Do not weaken protection to SameSite alone. Verify tenant boundaries and reset/session revocation.
@@ -170,13 +172,13 @@ Extract components and improve dark-mode/accessibility only as needed for the af
 
 - Confirm this direction and the historical-publication transition policy before the Standard measurement cutover.
 - Provide appropriate test-property access and provider configuration for GA4/Plausible connections; use secure configuration, not secrets pasted into chat. Confirm the geography dataset/provider licence and budget.
-- Participate in the controlled real-payment acceptance checks and confirm Stripe portal configuration. Existing coupon tests remain useful but cover a different case.
+- Participate in sandbox payment acceptance and confirm Stripe portal configuration. Validate live charge evidence when genuine customers buy, not through artificial real-card tests. Existing coupon tests remain useful but cover a different case.
 - Choose/authorize backup storage and recovery retention, then approve the isolated restore drill. No second always-on database needs to be created now.
 - Provide deployment access when needed and deploy the separately hosted marketing site in coordination with the product release. Confirm transactional email reaches real inboxes; a marketing CRM is not a prerequisite for password reset or ops alerts.
 - Review final customer-facing privacy, terms, and commercial promises, obtaining legal review where needed. Enterprise-style assurances are not to be promised before delivery is possible.
 - Recruit the initial validation cohort and agree on its reporting workflow and success criteria. Decide separately whether a limited Solo onboarding import should be tested; do not change entitlements or Stripe as an incidental consequence of this review.
 
-The next code pass should be **Step 1 after the short Step 0 verification**, not another pricing exercise, a new Enterprise architecture, or a full dashboard redesign.
+The bounded Step 0/observed-publication work is deployed; the next reporting-reliability pass is implemented locally. Next, release and verify that pass, then complete the remaining measurement/scope and forecast-quality acceptance checks alongside authorized backup/payment operations. This is not another pricing exercise, a new Enterprise architecture, or a full dashboard redesign.
 
 ## 7. December 1 Review Decisions
 

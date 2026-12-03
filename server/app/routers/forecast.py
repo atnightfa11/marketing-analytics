@@ -1,14 +1,14 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..dependencies import get_site_plan, require_site_access
 from ..dashboard_auth import require_dashboard_auth
 from ..entitlements import forecast_metric_allowed, display_plan_name
-from ..forecast_freshness import forecast_is_fresh
-from ..models import Forecast, get_session
+from ..forecast_status import completed_metric_history, forecast_state, history_forecast_status
+from ..models import Forecast, ForecastRefresh, get_session
 from ..schemas import ForecastResponse, ForecastPoint
 
 router = APIRouter(tags=["forecast"])
@@ -35,12 +35,19 @@ async def forecast(
         .order_by(Forecast.day.asc())
     )
     rows = (await session.execute(stmt)).scalars().all()
-    if len(rows) < 1:
-        return Response(status_code=status.HTTP_204_NO_CONTENT)  # type: ignore
-
-    latest = rows[-1]
-    if not forecast_is_fresh(latest):
-        return Response(status_code=status.HTTP_204_NO_CONTENT)  # type: ignore
+    latest = rows[-1] if rows else None
+    refresh = await session.get(ForecastRefresh, (site_id, plan, metric))
+    state = forecast_state(latest, refresh)
+    metadata = {}
+    if refresh is not None:
+        metadata = dict(observed_days=refresh.observed_days, missing_days=refresh.missing_days,
+                        data_through=refresh.data_through, attempted_at=refresh.attempted_at)
+    elif latest is None:
+        history, today, metadata = await completed_metric_history(session, site_id, plan, metric)
+        state = history_forecast_status(history, today, metadata)
+    if state != "ready":
+        return ForecastResponse(site_id=site_id, metric=metric, forecast=[], status=state,
+                                trained_at=latest.trained_at if latest else None, **metadata)
 
     request.app.state.prometheus_gauges["forecast_mape_gauge"].labels(site_id=site_id, metric=metric).set(latest.mape)
     if latest.has_anomaly:
@@ -51,6 +58,8 @@ async def forecast(
     return ForecastResponse(
         site_id=site_id,
         metric=metric,
+        status="ready",
+        **metadata,
         forecast=[_forecast_point_from_row(row) for row in rows],
         mape=latest.mape,
         has_anomaly=latest.has_anomaly,

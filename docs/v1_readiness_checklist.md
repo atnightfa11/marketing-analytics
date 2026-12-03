@@ -6,6 +6,8 @@ Latest production pass: [observed reporting / frozen DP release](release_2026_12
 
 Implementation status is not deployment evidence. October 21 changes remain local; Railway is available again and the owner will perform deployment. Local tests were rerun October 22, including PostgreSQL 17. See [the release runbook](release_2026_10_21.md) for rollout order, read-only preflight evidence, and remaining verification. Older production checkmarks below are historical observations, not verification of this release.
 
+Latest local follow-up: [reporting reliability](release_2026_12_02_reporting_reliability.md), not deployed. Shares, exact-label/coverage-aware comparisons, missing-day forecast handling, and explicit persisted forecast states are implemented. See [owner operating decisions](launch_operating_decisions.md) for backup authorization and payment acceptance. Older "real checkout" checklist items below mean genuine customer purchases; perform integration tests in a Stripe sandbox, not with artificial live charges.
+
 ## October 21 Code Pass
 
 - [x] Protect purged aggregate days from partial imports; require complete retained batches for rollback.

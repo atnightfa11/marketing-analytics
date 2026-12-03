@@ -280,6 +280,19 @@ class ReducerWatermark(Base):
     error: Mapped[str | None] = mapped_column(String, nullable=True)
 
 
+class ForecastRefresh(Base):
+    __tablename__ = "forecast_refreshes"
+
+    site_id: Mapped[str] = mapped_column(String, primary_key=True)
+    plan: Mapped[str] = mapped_column(String, primary_key=True)
+    metric: Mapped[str] = mapped_column(String, primary_key=True)
+    status: Mapped[str] = mapped_column(String(32), nullable=False)
+    attempted_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    data_through: Mapped[dt.date | None] = mapped_column(Date, nullable=True)
+    observed_days: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    missing_days: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+
+
 class Forecast(Base):
     __tablename__ = "forecasts"
     __table_args__ = (

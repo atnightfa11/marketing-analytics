@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import { breakdownShare, comparisonMetricValue } from "../utils/reporting";
 import type { BreakdownMetricKey } from "../api";
 import { breakdownMetricInlineLabels } from "../constants";
 import { CloseIcon, ExpandIcon } from "./icons";
@@ -44,22 +45,20 @@ export const TableBlock: React.FC<{
   const [expanded, setExpanded] = useState(false);
   const shareMetric = chooseShareMetric(rowDimension, metricKeys, primaryMetric);
   const valueMetric = chooseValueMetric(rowDimension, metricKeys, shareMetric, primaryMetric);
-  const maxValue = rows.reduce((max, row) => Math.max(max, getBreakdownMetricValue(row, shareMetric)), 0);
   const shareMetricTotal = totalsByMetric?.[shareMetric];
   const shareTotal =
     Number.isFinite(shareMetricTotal ?? Number.NaN)
       ? shareMetricTotal ?? 0
       : shareMetric === primaryMetric && Number.isFinite(total ?? Number.NaN)
         ? total ?? 0
-        : rows.reduce((sum, row) => sum + getBreakdownMetricValue(row, shareMetric), 0);
-  const comparisonRowsByLabel = new Map((comparison?.rows ?? []).map((row) => [row.label, row]));
+        : Number.NaN;
   const comparisonShareMetricTotal = comparison?.totalsByMetric?.[shareMetric];
   const comparisonShareTotal =
     Number.isFinite(comparisonShareMetricTotal ?? Number.NaN)
       ? comparisonShareMetricTotal ?? 0
-      : Number.isFinite(comparison?.total ?? Number.NaN)
+      : shareMetric === primaryMetric && Number.isFinite(comparison?.total ?? Number.NaN)
         ? comparison?.total ?? 0
-        : (comparison?.rows ?? []).reduce((sum, row) => sum + getBreakdownMetricValue(row, shareMetric), 0);
+        : Number.NaN;
   const showComparison = Boolean(comparison?.comparisonLabel);
 
   useEffect(() => {
@@ -113,12 +112,11 @@ export const TableBlock: React.FC<{
         {rows.map((row) => {
           const shareValue = getBreakdownMetricValue(row, shareMetric);
           const value = getBreakdownMetricValue(row, valueMetric);
-          const width = maxValue > 0 ? Math.max(1, (shareValue / maxValue) * 100) : 0;
-          const share = shareTotal > 0 ? shareValue / shareTotal : 0;
-          const comparisonRow = comparisonRowsByLabel.get(row.label);
-          const comparisonValue = comparisonRow ? getBreakdownMetricValue(comparisonRow, valueMetric) : 0;
-          const comparisonShareValue = comparisonRow ? getBreakdownMetricValue(comparisonRow, shareMetric) : 0;
-          const comparisonShare = comparisonShareTotal > 0 ? comparisonShareValue / comparisonShareTotal : 0;
+          const share = breakdownShare(shareValue, shareTotal);
+          const width = Number.isFinite(share) ? share * 100 : 0;
+          const comparisonValue = comparisonMetricValue(comparison, row.label, valueMetric);
+          const comparisonShareValue = comparisonMetricValue(comparison, row.label, shareMetric);
+          const comparisonShare = breakdownShare(comparisonShareValue, comparisonShareTotal);
           const isActive = Boolean(
             rowDimension && activeFilters?.some((f) => f.dimension === rowDimension && f.value === row.label)
           );
@@ -174,6 +172,7 @@ export const TableBlock: React.FC<{
                   comparisonShare={comparisonShare}
                   currentLabel={comparison?.currentLabel}
                   comparisonLabel={comparison?.comparisonLabel}
+                  status={comparison?.status ?? "unavailable"}
                 />
               ) : null}
             </div>
@@ -248,6 +247,7 @@ const BreakdownComparisonTooltip: React.FC<{
   comparisonShare: number;
   currentLabel?: string | null;
   comparisonLabel?: string | null;
+  status: BreakdownComparisonContext["status"];
 }> = ({
   valueMetric,
   shareMetric,
@@ -257,10 +257,11 @@ const BreakdownComparisonTooltip: React.FC<{
   comparisonShare,
   currentLabel,
   comparisonLabel,
+  status,
 }) => {
   const valueLabel = breakdownMetricInlineLabels[valueMetric].toLowerCase();
   const shareLabel = breakdownMetricInlineLabels[shareMetric].toLowerCase();
-  const delta = formatComparisonDelta(currentValue, comparisonValue);
+  const delta = formatComparisonDelta(currentValue, status === "ready" ? comparisonValue : Number.NaN);
   return (
     <div
       className="pointer-events-none absolute right-0 top-full z-30 mt-2 hidden w-64 rounded-md bg-[#111827] px-3 py-2.5 text-white shadow-xl group-hover:block group-focus-within:block"
@@ -285,6 +286,11 @@ const BreakdownComparisonTooltip: React.FC<{
         {formatMetricValue(valueMetric, comparisonValue)} {valueLabel}
       </div>
       <div className="mt-0.5 text-[11px] text-white/60">{comparisonLabel ?? "Comparison period"}</div>
+      {status !== "ready" && (
+        <div className="mt-1 text-[11px] text-white/70">
+          {status === "loading" ? "Loading comparison..." : status === "partial" ? "Incomplete comparison data" : "Comparison unavailable"}
+        </div>
+      )}
       <div className="mt-2 text-[11px] text-white/60">
         Share of {shareLabel}: <span className="metric-number text-white/80" style={fontMetric}>{formatBreakdownShare(comparisonShare)}</span>
       </div>
@@ -316,7 +322,8 @@ const chooseValueMetric = (
 };
 
 const formatBreakdownShare = (share: number): string => {
-  if (!Number.isFinite(share) || share <= 0) return "0%";
+  if (!Number.isFinite(share)) return "—";
+  if (share <= 0) return "0%";
   const pct = share * 100;
   if (pct < 0.5) return "<1%";
   if (pct < 10) return `${pct.toFixed(1)}%`;

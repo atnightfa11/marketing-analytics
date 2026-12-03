@@ -951,6 +951,16 @@
             }
           },
           {
+            "name": "label",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [{"type": "array", "items": {"type": "string"}, "maxItems": 50}, {"type": "null"}],
+              "title": "Label"
+            },
+            "description": "Repeat for exact comparison-row lookups. Full dimension totals are preserved."
+          },
+          {
             "name": "authorization",
             "in": "header",
             "required": false,
@@ -3463,6 +3473,9 @@
       },
       "BreakdownResponse": {
         "properties": {
+          "truncated": {"type": "boolean", "default": false},
+          "matched_labels": {"anyOf": [{"type": "array", "items": {"type": "string"}}, {"type": "null"}], "default": null},
+          "coverage_complete": {"type": "boolean", "default": false},
           "site_id": {
             "type": "string",
             "title": "Site Id"
@@ -3915,6 +3928,15 @@
       },
       "ForecastResponse": {
         "properties": {
+          "status": {
+            "type": "string",
+            "enum": ["ready", "pending", "insufficient_history", "insufficient_signal", "awaiting_data", "stale", "failed"],
+            "default": "ready"
+          },
+          "observed_days": {"anyOf": [{"type": "integer"}, {"type": "null"}], "default": null},
+          "missing_days": {"anyOf": [{"type": "integer"}, {"type": "null"}], "default": null},
+          "data_through": {"anyOf": [{"type": "string", "format": "date"}, {"type": "null"}], "default": null},
+          "attempted_at": {"anyOf": [{"type": "string", "format": "date-time"}, {"type": "null"}], "default": null},
           "site_id": {
             "type": "string",
             "title": "Site Id"
@@ -3931,16 +3953,19 @@
             "title": "Forecast"
           },
           "mape": {
-            "type": "number",
-            "title": "Mape"
+            "anyOf": [{"type": "number"}, {"type": "null"}],
+            "title": "Mape",
+            "default": null
           },
           "has_anomaly": {
             "type": "boolean",
-            "title": "Has Anomaly"
+            "title": "Has Anomaly",
+            "default": false
           },
           "z_score": {
             "type": "number",
-            "title": "Z Score"
+            "title": "Z Score",
+            "default": 0.0
           },
           "trained_at": {
             "anyOf": [
@@ -3959,10 +3984,7 @@
         "required": [
           "site_id",
           "metric",
-          "forecast",
-          "mape",
-          "has_anomaly",
-          "z_score"
+          "forecast"
         ],
         "title": "ForecastResponse"
       },
@@ -5382,6 +5404,7 @@
       },
       "SiteHealthResponse": {
         "properties": {
+          "forecast_states": {"type": "object", "additionalProperties": {"type": "string"}},
           "site_id": {
             "type": "string",
             "title": "Site Id"

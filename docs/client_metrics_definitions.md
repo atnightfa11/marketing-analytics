@@ -97,6 +97,14 @@ Primary GA4 reference: [Google Analytics dimensions and metrics](https://support
   - `limit` (optional, default `10`)
   - `hostname` (optional exact host filter, for subdomain/site-section views)
   - `day_type` (optional for `hour_of_day`/`day_of_week`; `all`, `weekday`, or `weekend`)
+  - `label` (optional repeated exact labels, at most 50, each at most 500 characters): retrieve the visible rows for comparison even when they are outside the other period's top N. This selects rows, not the totals denominator.
+
+Shares and comparisons:
+
+- Bars use the displayed metric share, not a ratio to the largest row. The denominator comes from the full dimension's metric totals before top-N or exact-label selection. Campaign shares are among rows with campaign attribution, not all site traffic. Overlapping visitor memberships are not represented as a partition of distinct people.
+- `truncated` describes whether the selected result set exceeded `limit`; `matched_labels` records the explicit lookup. An absent row is zero only after a successful, non-truncated exact lookup with reporting coverage. A missing/failed lookup is unavailable, not "New".
+- `coverage_complete` requires successful reduction with breakdown evidence on every requested reporting day (only eligible weekdays/weekends for dayparting). Hostname comparisons also require hostname-scoped rollup evidence. Unreduced days, aggregate-only imports, and unknown days do not prove a zero breakdown. This describes stored reporting coverage, not guaranteed capture of every visit.
+- Partial prior-period results remain inspectable, but percentage changes are withheld. Dashboard comparison dates are not silently shortened to the available history. Comparison trends align by calendar offset, preserving missing dates; KPI comparisons with missing metric days are unavailable rather than comparisons against partial totals.
 
 Breakdown definitions:
 
@@ -148,6 +156,10 @@ Quality notes:
 - Standard sessionization is replay-resistant and uses daily, server-derived `standard-id-v3` HMAC keys plus event timestamps to split visits after the configured inactivity timeout.
 - No new Standard DP claim applies to observed reporting. Historical DP-method metadata describes selected past KPI releases only; breakdowns, segments, and matched session conversion counters are not DP outputs.
 - Forecast training uses completed daily aggregate windows only; the current partial day is excluded from training and backtest scoring.
+- Missing dates are excluded from training, never zero-filled. Explicit published zeros remain observations. The 60-day gate counts distinct observed reporting dates, not rows or the calendar span between a few events. Historical outages and incomplete imports therefore cannot manufacture training history. A successful site/day watermark alone does not establish that every absent metric was zero. Daily chart lines also leave unknown dates as gaps rather than creating zero-traffic observations.
+- The model waits when the latest metric observation is older than yesterday in the site's reporting timezone. All-zero histories have insufficient signal. Anomaly/baseline lookbacks and fallback trend elapsed time use calendar dates, including gaps. This is not the broader matched-model backtesting/calibration project.
+- `GET /api/forecast/{metric}` returns HTTP 200 with an explicit `status`: `ready`, `pending`, `insufficient_history`, `insufficient_signal`, `awaiting_data`, `stale`, or `failed`. Non-ready responses contain `forecast: []`, not stale points; unavailable scores are `null`. The old ambiguous 204 response is retired. Authorization/entitlement errors remain 401/403.
+- Refresh outcomes persist in `forecast_refreshes` across process restarts, with attempt time, last observed day, distinct observed-day count, and interior missing-day count. Exception details remain in operator logs, not the customer response. A failed attempt is distinct from insufficient history; a fresh subsequent success clears it. Pre-migration forecasts without refresh metadata still use their training freshness until refreshed. Ready means current output exists, not a certified accuracy level.
 - Forecast fitting detects large completed-day spikes/drops and excludes those anomaly days from normal seasonality fitting. If the latest completed day is anomalous, `/api/forecast/{metric}` returns `has_anomaly=true`.
 - Forecast scoring is internal. Keep prediction intervals and truthful ready/building/stale behavior rather than adding a dashboard accuracy percentage. Matched baseline backtests and interval calibration remain acceptance work in the commercial readiness plan.
 - Dashboard notes are customer-authored annotations for business context. They do not change aggregate metrics, forecasts, or reducer output.

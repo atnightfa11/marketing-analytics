@@ -11,15 +11,14 @@ from typing import Iterable
 
 from prophet import Prophet
 from prophet.diagnostics import cross_validation
-from sqlalchemy import delete, select
+from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..alert_delivery import notify_anomaly_if_needed
 from ..config import get_settings
 from ..entitlements import forecast_metric_allowed
-from ..models import DpWindow, Forecast, ModelStore
-from ..report_history import published_plan_clause
-from ..reporting_time import site_today
+from ..models import Forecast, ModelStore
+from ..forecast_status import completed_metric_history, history_forecast_status, record_forecast_refresh
 from .ewma import ewma
 
 settings = get_settings()
@@ -36,20 +35,9 @@ ANOMALY_SPARSE_MIN_COUNT = 5.0
 RECENT_SCORE_DAYS = 60
 
 
-async def train_prophet(session: AsyncSession, site_id: str, metric: str, plan: str = "free"):
-    today_start = dt.datetime.combine(await site_today(session, site_id), dt.time.min, tzinfo=dt.timezone.utc)
-    stmt = (
-        select(DpWindow)
-        .where(
-            DpWindow.site_id == site_id,
-            DpWindow.metric == metric,
-            published_plan_clause(DpWindow, plan),
-            DpWindow.window_start < today_start,
-        )
-        .order_by(DpWindow.window_start.asc())
-    )
-    rows = (await session.execute(stmt)).scalars().all()
-    if len(rows) < 60:
+async def train_prophet(session: AsyncSession, site_id: str, metric: str, plan: str = "free", *, history=None):
+    rows, today, summary = history if history is not None else await completed_metric_history(session, site_id, plan, metric)
+    if history_forecast_status(rows, today, summary) != "pending":
         return None
 
     data = []
@@ -169,18 +157,9 @@ def _daily_dataframe(rows: Iterable[dict]):
     if not totals:
         return pd.DataFrame([], columns=["ds", "y"])
 
-    # Zero-fill missing calendar days so the model and anomaly detector see a
-    # continuous daily series. Absent days previously vanished entirely, which
-    # distorted seasonality/trend and let genuine zero-traffic days be confused
-    # with missing data (notably for sparse metrics like conversions/revenue).
-    start_day = min(totals)
-    end_day = max(totals)
-    data = []
-    current = start_day
-    while current <= end_day:
-        data.append({"ds": current, "y": totals.get(current, 0.0)})
-        current += dt.timedelta(days=1)
-    return pd.DataFrame(data)
+    # A published zero is evidence; an absent day is not. Prophet accepts dated
+    # observations with gaps. Never turn an outage or partial import into zeros.
+    return pd.DataFrame([{"ds": day, "y": totals[day]} for day in sorted(totals)])
 
 
 def _forecast_horizon_frame(df, horizon: int):
@@ -197,8 +176,10 @@ def _with_anomaly_flags(df):
     anomaly_z: list[float] = []
     anomaly_expected: list[float | None] = []
     values = [float(v) for v in df["y"].tolist()]
+    days = df["ds"].tolist()
     for index, value in enumerate(values):
-        history = values[max(0, index - ANOMALY_LOOKBACK_DAYS):index]
+        history = [values[pos] for pos in range(max(0, index - ANOMALY_LOOKBACK_DAYS), index)
+                   if days[index] - dt.timedelta(days=ANOMALY_LOOKBACK_DAYS) <= days[pos] < days[index]]
         if len(history) < ANOMALY_MIN_HISTORY:
             is_anomaly.append(False)
             anomaly_z.append(0.0)
@@ -292,21 +273,23 @@ def _recent_baseline_mape(df) -> float:
     anomaly_flags = [bool(v) for v in scored["is_anomaly"].tolist()]
     actual: list[float] = []
     predicted: list[float] = []
-    start_index = max(7, len(values) - RECENT_SCORE_DAYS)
-    for index in range(start_index, len(values)):
+    for index in range(max(7, len(values) - RECENT_SCORE_DAYS), len(values)):
+        if days[index] < days[-1] - dt.timedelta(days=RECENT_SCORE_DAYS):
+            continue
         if anomaly_flags[index]:
             continue
         trailing = [
             values[pos]
             for pos in range(max(0, index - 28), index)
-            if not anomaly_flags[pos]
+            if not anomaly_flags[pos] and days[pos] >= days[index] - dt.timedelta(days=28)
         ]
         if len(trailing) < 7:
             continue
         same_weekday = [
             values[pos]
             for pos in range(max(0, index - 56), index)
-            if not anomaly_flags[pos] and days[pos].weekday() == days[index].weekday()
+            if not anomaly_flags[pos] and days[pos] >= days[index] - dt.timedelta(days=56)
+            and days[pos].weekday() == days[index].weekday()
         ]
         if same_weekday:
             prediction = statistics.median(same_weekday[-4:])
@@ -371,6 +354,7 @@ async def _train_ewma_fallback(
         df_for_fit = clean_df.sort_values("ds")
     else:
         df_for_fit = df.sort_values("ds")
+    df_for_fit = df_for_fit[df_for_fit["ds"] >= last_observed_day - dt.timedelta(days=55)]
     values = [float(v) for v in df_for_fit["y"].tolist()]
     days = [d for d in df_for_fit["ds"].tolist()]
     if len(values) < 14:
@@ -378,7 +362,9 @@ async def _train_ewma_fallback(
 
     smoothed = ewma(values, span=min(14, max(3, len(values) // 4)))
     last_level = smoothed[-1]
-    tail = values[-min(30, len(values)) :]
+    tail = [value for day, value in zip(days, values) if day >= last_observed_day - dt.timedelta(days=29)]
+    if len(tail) < 7:
+        return None
     smooth_tail = smoothed[-len(tail) :]
     mape = _recent_baseline_mape(df)
     if not math.isfinite(mape):
@@ -394,7 +380,7 @@ async def _train_ewma_fallback(
 
     trend = 0.0
     if len(smoothed) >= 8:
-        trend = (smoothed[-1] - smoothed[-8]) / 7.0
+        trend = (smoothed[-1] - smoothed[-8]) / max(1, (days[-1] - days[-8]).days)
 
     sigma = max(1.0, statistics.pstdev(tail)) if len(tail) > 1 else max(1.0, abs(last_level) * 0.08)
     horizon = max(1, settings.FORECAST_HORIZON_DAYS)
@@ -465,11 +451,26 @@ async def refresh_site_metric_forecast(
         await session.commit()
         return None
 
-    forecasts = await train_prophet(session, site_id=site_id, metric=metric, plan=plan)
-    if forecasts is None:
-        await _replace_metric_forecasts(session, site_id=site_id, metric=metric, plan=plan)
-        await session.commit()
-    elif forecasts:
+    attempted_at = dt.datetime.now(dt.timezone.utc)
+    summary = {"observed_days": 0, "missing_days": 0, "data_through": None}
+    try:
+        rows, today, summary = await completed_metric_history(session, site_id, plan, metric)
+        outcome = history_forecast_status(rows, today, summary)
+        forecasts = None
+        if outcome == "pending":
+            forecasts = await train_prophet(session, site_id=site_id, metric=metric, plan=plan,
+                                           history=(rows, today, summary))
+            outcome = "ready" if forecasts else "insufficient_signal"
+        if not forecasts:
+            await _replace_metric_forecasts(session, site_id=site_id, metric=metric, plan=plan)
+        await record_forecast_refresh(session, site_id=site_id, plan=plan, metric=metric,
+                                      status=outcome, attempted_at=attempted_at, summary=summary)
+    except Exception:
+        await session.rollback()
+        await record_forecast_refresh(session, site_id=site_id, plan=plan, metric=metric,
+                                      status="failed", attempted_at=attempted_at, summary=summary)
+        raise
+    if forecasts:
         await notify_anomaly_if_needed(session, site_id=site_id, metric=metric, forecast=forecasts[0])
     return forecasts
 

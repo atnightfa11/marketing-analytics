@@ -807,6 +807,8 @@ def build_breakdown_response_from_buckets(
     dimension: BreakdownDimension,
     buckets: dict[str, dict[str, float]],
     limit: int,
+    labels: list[str] | None = None,
+    coverage_complete: bool = False,
 ) -> BreakdownResponse:
     metric_keys = BREAKDOWN_METRIC_ORDER[dimension]
     primary_metric = BREAKDOWN_PRIMARY_METRIC[dimension]
@@ -821,7 +823,9 @@ def build_breakdown_response_from_buckets(
         for metric in metric_keys:
             totals[metric] += metrics.get(metric, 0.0)
 
-    ordered = ordered_buckets(dimension, buckets, primary_metric, limit)
+    # Totals always describe the full dimension, not the visible/top-N rows.
+    selected = buckets if labels is None else {label: buckets[label] for label in labels if label in buckets}
+    ordered = ordered_buckets(dimension, selected, primary_metric, limit)
     rows = [
         BreakdownRow(
             label=label,
@@ -838,4 +842,7 @@ def build_breakdown_response_from_buckets(
         metric_keys=list(metric_keys),
         totals={metric: totals.get(metric, 0.0) for metric in metric_keys},
         rows=rows,
+        truncated=len(selected) > len(rows),
+        matched_labels=labels,
+        coverage_complete=coverage_complete,
     )

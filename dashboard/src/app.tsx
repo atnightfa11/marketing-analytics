@@ -1,4 +1,5 @@
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { alignComparisonDays, forecastPresentation } from "./utils/reporting";
 import { BillingUsagePanel } from "./components/BillingUsagePanel";
 import { BrowserRouter, Link, Navigate, Route, Routes, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import {
@@ -106,7 +107,6 @@ import type {
   BreakdownTableRow,
   ChartGranularity,
   ComparisonPoint,
-  DailyValuePoint,
   DateRange,
   ForecastOption,
   GoalMetric,
@@ -375,12 +375,6 @@ const formatRangeLabel = (start: string, end: string) => {
     return startDate.toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
   }
   if (startDate.getFullYear() === endDate.getFullYear()) {
-    if (startDate.getMonth() === endDate.getMonth()) {
-      return `${startDate.toLocaleDateString(undefined, { month: "short", day: "numeric" })} - ${endDate.toLocaleDateString(
-        undefined,
-        { day: "numeric", year: "numeric" }
-      )}`;
-    }
     return `${startDate.toLocaleDateString(undefined, { month: "short", day: "numeric" })} - ${endDate.toLocaleDateString(
       undefined,
       { month: "short", day: "numeric", year: "numeric" }
@@ -483,6 +477,9 @@ const breakdownResponseToData = (response: BreakdownResponse): BreakdownData => 
   primaryMetric: response.primary_metric,
   metricKeys: response.metric_keys ?? [response.primary_metric],
   totalsByMetric: response.totals ?? {},
+  coverageComplete: response.coverage_complete === true,
+  matchedLabels: response.matched_labels,
+  truncated: response.truncated,
 });
 
 const breakdownSectionLabels: Record<BreakdownDimension, string> = {
@@ -586,39 +583,6 @@ const enumerateDays = (startDay: string, endDay: string): string[] => {
     days.push(formatIsoDate(cursor));
   }
   return days;
-};
-
-const fillMissingDaysWithZero = (
-  entries: DailyValuePoint[],
-  rangeStart: string,
-  rangeEnd: string,
-  observedCountDays: Set<string>,
-  earliestObservedCountDay: string | null,
-  latestObservedCountDay: string | null
-): DailyValuePoint[] => {
-  if (!earliestObservedCountDay || !latestObservedCountDay) {
-    return entries;
-  }
-  const fromCoverage = rangeStart > earliestObservedCountDay ? rangeStart : earliestObservedCountDay;
-  const toCoverage = rangeEnd < latestObservedCountDay ? rangeEnd : latestObservedCountDay;
-  if (fromCoverage > toCoverage) {
-    return entries;
-  }
-  const byDay = new Map(entries.map((entry) => [entry.day, entry.value]));
-  const result: DailyValuePoint[] = [];
-  for (const day of enumerateDays(rangeStart, rangeEnd)) {
-    const existing = byDay.get(day);
-    if (existing !== undefined) {
-      result.push({ day, value: existing });
-      continue;
-    }
-    const inReducerCoverage = day >= fromCoverage && day <= toCoverage;
-    const hasAnyCountSignal = observedCountDays.has(day);
-    if (inReducerCoverage && !hasAnyCountSignal) {
-      result.push({ day, value: 0 });
-    }
-  }
-  return result;
 };
 
 const buildSeededDailySeries = (days: number = 180) => {
@@ -760,7 +724,7 @@ const Overview: React.FC = () => {
   const [forecastMeta, setForecastMeta] = useState<
     Pick<
       ForecastResponse,
-      "has_anomaly" | "trained_at" | "anomaly_day" | "anomaly_actual" | "anomaly_expected"
+      "has_anomaly" | "trained_at" | "anomaly_day" | "anomaly_actual" | "anomaly_expected" | "status"
     > | null
   >(null);
   const [forecastError, setForecastError] = useState<string | null>(null);
@@ -782,6 +746,7 @@ const Overview: React.FC = () => {
     createEmptyBreakdownMap()
   );
   const [comparisonBreakdownsReady, setComparisonBreakdownsReady] = useState(false);
+  const [comparisonBreakdownErrors, setComparisonBreakdownErrors] = useState<BreakdownErrorMap>({});
   const [breakdownErrors, setBreakdownErrors] = useState<BreakdownErrorMap>({});
   const [hostnameOptions, setHostnameOptions] = useState<string[]>([]);
   const [hostnameError, setHostnameError] = useState<string | null>(null);
@@ -1041,6 +1006,7 @@ const Overview: React.FC = () => {
       else if (selectedMetric === "revenue") seededMetricSeries = seededSeries.revenue;
       setForecast(buildSeededForecast(seededMetricSeries, 120));
       setForecastMeta({
+        status: "ready",
         has_anomaly: false,
         trained_at: new Date().toISOString(),
         anomaly_day: null,
@@ -1051,11 +1017,16 @@ const Overview: React.FC = () => {
       return;
     }
     if (!canQuery) return;
+    let cancelled = false;
     setForecastError(null);
+    setForecast([]);
+    setForecastMeta(null);
     fetchForecast(token ?? undefined, selectedMetric, siteId)
       .then((data) => {
+        if (cancelled) return;
         setForecast(data.forecast);
         setForecastMeta({
+          status: data.status ?? (data.forecast.length ? "ready" : "pending"),
           has_anomaly: data.has_anomaly,
           trained_at: data.trained_at ?? null,
           anomaly_day: data.anomaly_day ?? null,
@@ -1064,6 +1035,7 @@ const Overview: React.FC = () => {
         });
       })
       .catch((error) => {
+        if (cancelled) return;
         const message = extractApiErrorMessage(error);
         setForecast([]);
         setForecastMeta({
@@ -1076,6 +1048,7 @@ const Overview: React.FC = () => {
         setForecastError(message ?? "Unable to load the current forecast.");
         console.error(error);
       });
+    return () => { cancelled = true; };
   }, [canQuery, token, selectedMetric, siteId, showSeededBreakdowns]);
 
   // Per-metric anomaly flags (range-independent) so the Insights card can surface
@@ -1125,33 +1098,6 @@ const Overview: React.FC = () => {
     const bounds = resolveRangeBounds(rangeKey, custom, siteTimezone);
     if (!bounds) return entries;
     return entries.filter((entry) => entry.day >= bounds.start && entry.day <= bounds.end);
-  };
-  const maybeFillMissingDailyZeros = (
-    metric: string,
-    entries: DailyValuePoint[],
-    rangeKey: RangeOption = range,
-    custom: DateRange = customRange
-  ): DailyValuePoint[] => {
-    const isCountMetric = [
-      "pageviews",
-      "uniques",
-      "sessions",
-      "conversions",
-      "revenue",
-      "bounced_sessions",
-      "visit_duration_seconds",
-    ].includes(metric);
-    if (!isCountMetric) return entries;
-    const bounds = resolveRangeBounds(rangeKey, custom, siteTimezone);
-    if (!bounds) return entries;
-    return fillMissingDaysWithZero(
-      entries,
-      bounds.start,
-      bounds.end,
-      observedCountDaySet,
-      earliestObservedCountDay,
-      latestObservedCountDay
-    );
   };
 
   const buildMetricRows = (
@@ -1213,51 +1159,33 @@ const Overview: React.FC = () => {
         : toDaily(aggregateMap.visit_duration_seconds ?? []),
     [showSeededBreakdowns, seededSeries.visit_duration_seconds, aggregateMap, siteTimezone]
   );
-  const observedCountDayList = useMemo(() => {
-    const set = new Set<string>();
-    [pageviewsAll, uniquesAll, sessionsAll, conversionsAll, revenueAll].forEach((series) => {
-      series.forEach((entry) => set.add(entry.day));
-    });
-    return Array.from(set).sort((a, b) => a.localeCompare(b));
-  }, [pageviewsAll, uniquesAll, sessionsAll, conversionsAll, revenueAll]);
-  const observedCountDaySet = useMemo(() => new Set(observedCountDayList), [observedCountDayList]);
-  const earliestObservedCountDay = observedCountDayList[0] ?? null;
-  const latestObservedCountDay =
-    observedCountDayList.length > 0 ? observedCountDayList[observedCountDayList.length - 1] : null;
-
   const dailyPageviews = useMemo(
-    () => maybeFillMissingDailyZeros("pageviews", filterByRange(pageviewsAll, range, customRange), range, customRange),
-    [pageviewsAll, range, customRange, observedCountDayList]
+    () => filterByRange(pageviewsAll, range, customRange),
+    [pageviewsAll, range, customRange, siteTimezone]
   );
   const dailyUniques = useMemo(
-    () => maybeFillMissingDailyZeros("uniques", filterByRange(uniquesAll, range, customRange), range, customRange),
-    [uniquesAll, range, customRange, observedCountDayList]
+    () => filterByRange(uniquesAll, range, customRange),
+    [uniquesAll, range, customRange, siteTimezone]
   );
   const dailySessions = useMemo(
-    () => maybeFillMissingDailyZeros("sessions", filterByRange(sessionsAll, range, customRange), range, customRange),
-    [sessionsAll, range, customRange, observedCountDayList]
+    () => filterByRange(sessionsAll, range, customRange),
+    [sessionsAll, range, customRange, siteTimezone]
   );
   const dailyConversions = useMemo(
-    () => maybeFillMissingDailyZeros("conversions", filterByRange(conversionsAll, range, customRange), range, customRange),
-    [conversionsAll, range, customRange, observedCountDayList]
+    () => filterByRange(conversionsAll, range, customRange),
+    [conversionsAll, range, customRange, siteTimezone]
   );
   const dailyRevenue = useMemo(
-    () => maybeFillMissingDailyZeros("revenue", filterByRange(revenueAll, range, customRange), range, customRange),
-    [revenueAll, range, customRange, observedCountDayList]
+    () => filterByRange(revenueAll, range, customRange),
+    [revenueAll, range, customRange, siteTimezone]
   );
   const dailyBouncedSessions = useMemo(
-    () => maybeFillMissingDailyZeros("bounced_sessions", filterByRange(bouncedSessionsAll, range, customRange), range, customRange),
-    [bouncedSessionsAll, range, customRange, observedCountDayList]
+    () => filterByRange(bouncedSessionsAll, range, customRange),
+    [bouncedSessionsAll, range, customRange, siteTimezone]
   );
   const dailyVisitDurationSeconds = useMemo(
-    () =>
-      maybeFillMissingDailyZeros(
-        "visit_duration_seconds",
-        filterByRange(visitDurationSecondsAll, range, customRange),
-        range,
-        customRange
-      ),
-    [visitDurationSecondsAll, range, customRange, observedCountDayList]
+    () => filterByRange(visitDurationSecondsAll, range, customRange),
+    [visitDurationSecondsAll, range, customRange, siteTimezone]
   );
   const avgPagesPerVisitAll = useMemo(() => {
     const pageviewsMap = mapByDay(pageviewsAll);
@@ -1584,15 +1512,6 @@ const Overview: React.FC = () => {
     }
   }, [range, customRange.start, customRange.end]);
 
-  useEffect(() => {
-    if (!availableBounds || compareMode !== "custom" || !compareRange.start || !compareRange.end) return;
-    setCompareRange((prev) => {
-      const nextStart = prev.start < availableBounds.min ? availableBounds.min : prev.start;
-      const nextEnd = prev.end > availableBounds.max ? availableBounds.max : prev.end;
-      return { start: nextStart, end: nextEnd };
-    });
-  }, [availableBounds, compareMode, compareRange.start, compareRange.end]);
-
   const todayKey = useMemo(() => isoDayForDateInTimeZone(new Date(), siteTimezone), [siteTimezone]);
   const lastActualDay = dailySelected.length > 0 ? dailySelected[dailySelected.length - 1].day : null;
   const hasTodayActual = dailySelected.some((entry) => entry.day === todayKey);
@@ -1637,15 +1556,8 @@ const Overview: React.FC = () => {
 
   const forecastLabel = forecastWindow.label;
   const forecastHorizon = useMemo(() => {
-    const entries = forecastWindow.entries;
-    if (entries.some((entry) => entry.day === todayKey)) return entries;
-    const firstFutureEntry = entries.find((entry) => entry.day > todayKey) ?? forecast.find((entry) => entry.day > todayKey);
-    if (!firstFutureEntry) return entries;
-    const todayEntry: ForecastEntry = { ...firstFutureEntry, day: todayKey };
-    const nextEntries = [todayEntry, ...entries.filter((entry) => entry.day > todayKey)];
-    if (selectedForecast.kind === "days") return nextEntries.slice(0, selectedForecast.days);
-    return nextEntries;
-  }, [forecastWindow.entries, todayKey, forecast, selectedForecast]);
+    return forecastWindow.entries;
+  }, [forecastWindow.entries]);
 
   useEffect(() => {
     const preferredDate = primaryRangeBounds
@@ -1669,20 +1581,15 @@ const Overview: React.FC = () => {
     compareEnd.setDate(compareEnd.getDate() - 1);
     const compareStart = new Date(compareEnd);
     compareStart.setDate(compareStart.getDate() - (diffDays - 1));
-    const minDate = parseDay(availableBounds.min);
-    const maxDate = parseDay(availableBounds.max);
-    const clampDate = (date: Date) => new Date(Math.min(Math.max(date.getTime(), minDate.getTime()), maxDate.getTime()));
-    const clampedStart = clampDate(compareStart);
-    const clampedEnd = clampDate(compareEnd);
-    return { start: formatIsoDate(clampedStart), end: formatIsoDate(clampedEnd) };
+    return { start: formatIsoDate(compareStart), end: formatIsoDate(compareEnd) };
   }, [availableBounds, primaryRangeBounds]);
 
   const comparisonBounds = useMemo(() => {
     if (!compareEnabled || !availableBounds) return null;
     if (compareMode === "previous") return previousBounds;
     if (!compareRange.start || !compareRange.end) return null;
-    const startCandidate = compareRange.start < availableBounds.min ? availableBounds.min : compareRange.start;
-    const endCandidate = compareRange.end > availableBounds.max ? availableBounds.max : compareRange.end;
+    const startCandidate = compareRange.start;
+    const endCandidate = compareRange.end;
     const start = startCandidate <= endCandidate ? startCandidate : endCandidate;
     const end = startCandidate <= endCandidate ? endCandidate : startCandidate;
     return { start, end };
@@ -1704,11 +1611,13 @@ const Overview: React.FC = () => {
     if (!canQuery || showSeededBreakdowns || !compareEnabled || !comparisonBounds) {
       setComparisonBreakdownData(createEmptyBreakdownMap());
       setComparisonBreakdownsReady(false);
+      setComparisonBreakdownErrors({});
       return;
     }
 
     let cancelled = false;
     setComparisonBreakdownsReady(false);
+    setComparisonBreakdownErrors({});
     Promise.allSettled(
       breakdownDimensions.map((dimension) =>
         fetchBreakdown(
@@ -1719,7 +1628,8 @@ const Overview: React.FC = () => {
           comparisonBounds.end,
           dimension === "hour_of_day" ? 24 : dimension === "day_of_week" ? 7 : 50,
           hostnameFilter,
-          dimension === "hour_of_day" || dimension === "day_of_week" ? timePartingDayType : undefined
+          dimension === "hour_of_day" || dimension === "day_of_week" ? timePartingDayType : undefined,
+          breakdownData[dimension].rows.map((row) => row.label)
         ).then((response) => ({
           dimension,
           response,
@@ -1728,14 +1638,17 @@ const Overview: React.FC = () => {
     ).then((results) => {
       if (cancelled) return;
       const next = createEmptyBreakdownMap();
-      results.forEach((result) => {
+      const nextErrors: BreakdownErrorMap = {};
+      results.forEach((result, index) => {
         if (result.status === "rejected") {
+          nextErrors[breakdownDimensions[index]] = "Comparison unavailable";
           console.error(result.reason);
           return;
         }
         next[result.value.dimension] = breakdownResponseToData(result.value.response);
       });
       setComparisonBreakdownData(next);
+      setComparisonBreakdownErrors(nextErrors);
       setComparisonBreakdownsReady(true);
     });
 
@@ -1751,16 +1664,13 @@ const Overview: React.FC = () => {
     siteId,
     hostnameFilter,
     timePartingDayType,
+    breakdownData,
   ]);
 
   const filterByWindow = (entries: { day: string; value: number }[], start: string, end: string) => {
     if (entries.length === 0) return entries;
-    const minDate = parseDay(entries[0].day);
-    const maxDate = parseDay(entries[entries.length - 1].day);
-    const clampDate = (date: Date) =>
-      new Date(Math.min(Math.max(date.getTime(), minDate.getTime()), maxDate.getTime()));
-    const startDate = clampDate(parseDay(start));
-    const endDate = clampDate(parseDay(end));
+    const startDate = parseDay(start);
+    const endDate = parseDay(end);
     const from = startDate <= endDate ? startDate : endDate;
     const to = startDate <= endDate ? endDate : startDate;
     return entries.filter((entry) => {
@@ -1772,71 +1682,39 @@ const Overview: React.FC = () => {
   const getSeriesForBounds = (metric: string, bounds: { start: string; end: string } | null) => {
     if (!bounds) return [];
     const entries = getUnfilteredSeries(metric);
-    const filtered = filterByWindow(entries, bounds.start, bounds.end);
-    const isCountMetric = [
-      "pageviews",
-      "uniques",
-      "sessions",
-      "conversions",
-      "revenue",
-      "bounced_sessions",
-      "visit_duration_seconds",
-    ].includes(metric);
-    if (!isCountMetric) return filtered;
-    return fillMissingDaysWithZero(
-      filtered,
-      bounds.start,
-      bounds.end,
-      observedCountDaySet,
-      earliestObservedCountDay,
-      latestObservedCountDay
-    );
+    return filterByWindow(entries, bounds.start, bounds.end);
   };
 
   const getComparisonSeries = (metric: string) => getSeriesForBounds(metric, comparisonBounds);
 
   const comparisonAligned = useMemo(() => {
-    if (!compareEnabled) return new Map<string, ComparisonPoint>();
+    if (!compareEnabled || !primaryRangeBounds || !comparisonBounds) return new Map<string, ComparisonPoint>();
     const compareEntries = getComparisonSeries(selectedMetric);
     if (compareEntries.length === 0 || dailySelected.length === 0) return new Map<string, ComparisonPoint>();
-    const minLength = Math.min(dailySelected.length, compareEntries.length);
-    const primarySlice = dailySelected.slice(dailySelected.length - minLength);
-    const compareSlice = compareEntries.slice(compareEntries.length - minLength);
-    const map = new Map<string, ComparisonPoint>();
-    primarySlice.forEach((row, index) => {
-      const compareValue = compareSlice[index]?.value;
-      if (Number.isFinite(compareValue)) {
-        map.set(row.day, {
-          day: compareSlice[index]?.day ?? row.day,
-          value: compareValue,
-        });
-      }
-    });
-    return map;
-  }, [compareEnabled, dailySelected, selectedMetric, comparisonBounds, compareMode, compareRange, aggregateMap]);
+    return alignComparisonDays(dailySelected.map((row) => row.day), compareEntries,
+      primaryRangeBounds.start, comparisonBounds.start);
+  }, [compareEnabled, dailySelected, selectedMetric, primaryRangeBounds, comparisonBounds, compareMode, compareRange, aggregateMap]);
 
-  const comparisonTotals = compareEnabled
-    ? computeKpiValues({
-        pageviews: getComparisonSeries("pageviews"),
-        uniques: getComparisonSeries("uniques"),
-        sessions: getComparisonSeries("sessions"),
-        conversions: getComparisonSeries("conversions"),
-        revenue: getComparisonSeries("revenue"),
-        bouncedSessions: getComparisonSeries("bounced_sessions"),
-        visitDurationSeconds: getComparisonSeries("visit_duration_seconds"),
-      })
-    : null;
-  const previousTotals = previousBounds
-    ? computeKpiValues({
-        pageviews: getSeriesForBounds("pageviews", previousBounds),
-        uniques: getSeriesForBounds("uniques", previousBounds),
-        sessions: getSeriesForBounds("sessions", previousBounds),
-        conversions: getSeriesForBounds("conversions", previousBounds),
-        revenue: getSeriesForBounds("revenue", previousBounds),
-        bouncedSessions: getSeriesForBounds("bounced_sessions", previousBounds),
-        visitDurationSeconds: getSeriesForBounds("visit_duration_seconds", previousBounds),
-      })
-    : null;
+  const comparisonValuesForBounds = (bounds: DateRange | null) => {
+    if (!bounds) return null;
+    const values = computeKpiValues({
+      pageviews: getSeriesForBounds("pageviews", bounds),
+      uniques: getSeriesForBounds("uniques", bounds),
+      sessions: getSeriesForBounds("sessions", bounds),
+      conversions: getSeriesForBounds("conversions", bounds),
+      revenue: getSeriesForBounds("revenue", bounds),
+      bouncedSessions: getSeriesForBounds("bounced_sessions", bounds),
+      visitDurationSeconds: getSeriesForBounds("visit_duration_seconds", bounds),
+    });
+    const expectedDays = enumerateDays(bounds.start, bounds.end);
+    for (const metric of Object.keys(values) as (keyof typeof values)[]) {
+      const observed = new Set(getSeriesForBounds(metric, bounds).filter((row) => Number.isFinite(row.value)).map((row) => row.day));
+      if (!expectedDays.every((day) => observed.has(day))) values[metric] = Number.NaN;
+    }
+    return values;
+  };
+  const comparisonTotals = compareEnabled ? comparisonValuesForBounds(comparisonBounds) : null;
+  const previousTotals = comparisonValuesForBounds(previousBounds);
   const kpiComparisonValues = compareEnabled ? comparisonTotals : previousTotals;
   const kpiComparisonLabel = comparisonBounds
     ? compareMode === "previous"
@@ -1853,18 +1731,24 @@ const Overview: React.FC = () => {
     (
       rows: BreakdownTableRow[],
       total: number,
-      totalsByMetric: BreakdownMetricTotals
+      totalsByMetric: BreakdownMetricTotals,
+      dimension: BreakdownDimension
     ): BreakdownComparisonContext | null => {
-      if (!compareEnabled || !comparisonBounds || !comparisonRangeLabel || !comparisonBreakdownsReady) return null;
+      if (!compareEnabled || !comparisonBounds || !comparisonRangeLabel) return null;
       return {
         rows,
         total,
         totalsByMetric,
         currentLabel: currentRangeLabel ?? range,
         comparisonLabel: comparisonRangeLabel,
+        status: !comparisonBreakdownsReady ? "loading"
+          : comparisonBreakdownErrors[dimension] ? "unavailable"
+          : comparisonBreakdownData[dimension].coverageComplete ? "ready" : "partial",
+        matchedLabels: comparisonBreakdownData[dimension].matchedLabels,
+        truncated: comparisonBreakdownData[dimension].truncated,
       };
     },
-    [compareEnabled, comparisonBounds, comparisonRangeLabel, comparisonBreakdownsReady, currentRangeLabel, range]
+    [compareEnabled, comparisonBounds, comparisonRangeLabel, comparisonBreakdownsReady, comparisonBreakdownErrors, comparisonBreakdownData, currentRangeLabel, range]
   );
   const insightComparisonBounds = comparisonBounds ?? previousBounds;
   useEffect(() => {
@@ -2178,21 +2062,24 @@ const Overview: React.FC = () => {
   const hasForecast = chartData.some((point) => point.forecast !== null);
   const hasForecastBand = chartData.some((point) => point.forecastBandSpan !== null);
   const hasCurrentForecastRows = forecast.length > 0;
+  const forecastStateCopy = forecastError
+    ? { label: "Forecast unavailable", detail: "Unable to load the current forecast." }
+    : forecastPresentation(forecastMeta?.status);
   const forecastMutedNote = useSegmentAggregates
     ? "Forecasts are site-level. Clear the segment to view the forecast."
     : hasCurrentForecastRows
       ? "Forecast unavailable in selected date range."
-      : "Forecast building - needs about 60 complete days of history.";
+      : forecastStateCopy.detail;
   const forecastFreshnessText = hasForecast
     ? forecastMeta?.trained_at
       ? `Updated ${formatRelativeTime(forecastMeta.trained_at)}`
       : "Updated recently"
-    : "Forecast building";
+    : useSegmentAggregates ? "Site-level forecast" : forecastStateCopy.label;
   const forecastFreshnessDetail = hasForecast
     ? forecastMeta?.trained_at
       ? `Last trained ${formatDateTime(forecastMeta.trained_at)}`
       : "Fresh forecast returned by the API."
-    : "Valid will show forecasts here after enough complete daily history has been reduced.";
+    : forecastMutedNote;
   const selectedRangeDayCount = rangeDomainDays.length;
 
   const seededBreakdownTotals = useMemo(
@@ -2451,7 +2338,8 @@ const Overview: React.FC = () => {
         comparison: comparisonContextFor(
           comparisonPageRows,
           comparisonBreakdownData.pages.total,
-          comparisonBreakdownData.pages.totalsByMetric
+          comparisonBreakdownData.pages.totalsByMetric,
+          "pages"
         ),
       },
       {
@@ -2469,7 +2357,8 @@ const Overview: React.FC = () => {
         comparison: comparisonContextFor(
           comparisonCountryRows,
           comparisonBreakdownData.countries.total,
-          comparisonBreakdownData.countries.totalsByMetric
+          comparisonBreakdownData.countries.totalsByMetric,
+          "countries"
         ),
       },
       {
@@ -2487,7 +2376,8 @@ const Overview: React.FC = () => {
         comparison: comparisonContextFor(
           comparisonDeviceRows,
           comparisonBreakdownData.devices.total,
-          comparisonBreakdownData.devices.totalsByMetric
+          comparisonBreakdownData.devices.totalsByMetric,
+          "devices"
         ),
       },
       {
@@ -2507,7 +2397,8 @@ const Overview: React.FC = () => {
         comparison: comparisonContextFor(
           comparisonGoalRows,
           comparisonBreakdownData.conversions.total,
-          comparisonBreakdownData.conversions.totalsByMetric
+          comparisonBreakdownData.conversions.totalsByMetric,
+          "conversions"
         ),
       },
     ];
@@ -3282,8 +3173,7 @@ const Overview: React.FC = () => {
                         aria-label="Comparison start date"
                         className={dashboardControlClass}
                         style={fontBody}
-                        min={availableBounds?.min}
-                        max={availableBounds?.max}
+                        max={todayKey}
                         value={compareRange.start}
                         onChange={(event) =>
                           setCompareRange((prev) => {
@@ -3301,8 +3191,7 @@ const Overview: React.FC = () => {
                         aria-label="Comparison end date"
                         className={dashboardControlClass}
                         style={fontBody}
-                        min={availableBounds?.min}
-                        max={availableBounds?.max}
+                        max={todayKey}
                         value={compareRange.end}
                         onChange={(event) =>
                           setCompareRange((prev) => {
@@ -4137,7 +4026,8 @@ const Overview: React.FC = () => {
               comparison={comparisonContextFor(
                 acquisitionComparisonRows,
                 acquisitionComparisonTotal,
-                acquisitionComparisonTotalsByMetric
+                acquisitionComparisonTotalsByMetric,
+                acquisitionBackendDimension
               )}
               rowDimension={acquisitionDimensionKey}
               activeFilters={activeFilters}
@@ -4965,7 +4855,9 @@ const Settings: React.FC = () => {
     ? `${health.latest_reducer_status}${health.latest_reducer_day ? ` through ${formatShortDate(health.latest_reducer_day)}` : ""}`
     : "No reducer run recorded yet.";
   const forecastSummary = health
-    ? health.forecast_metrics_ready.length > 0
+    ? health.forecast_states && Object.keys(health.forecast_states).length > 0
+      ? Object.entries(health.forecast_states).map(([metric, state]) => `${metricLabels[metric] ?? metric}: ${forecastPresentation(state).label}`).join("; ")
+      : health.forecast_metrics_ready.length > 0
       ? `${health.forecast_metrics_ready.join(", ")} ready${
           health.forecast_metrics_building.length > 0 ? `; ${health.forecast_metrics_building.join(", ")} building` : ""
         }`

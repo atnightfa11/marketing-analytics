@@ -180,12 +180,13 @@ def test_dayparting_uses_event_time_and_site_zone_not_browser_zone():
 @pytest.mark.asyncio
 async def test_forecast_excludes_incomplete_local_day_even_after_utc_midnight(client, monkeypatch):
     from app.scheduler import prophet_job
+    from app import forecast_status
     site_id = "forecast-local-day"
     local_today = date(2026, 5, 7)
     async def today_for_site(session, queried_site):
         assert queried_site == site_id
         return local_today
-    monkeypatch.setattr(prophet_job, "site_today", today_for_site)
+    monkeypatch.setattr(forecast_status, "site_today", today_for_site)
     for offset in range(60):
         await _insert_dp_window(site_id=site_id, plan="free", metric="pageviews", value=100,
                                 window_start=datetime.combine(local_today - timedelta(days=offset), datetime.min.time(), timezone.utc))
@@ -1649,7 +1650,10 @@ async def test_stale_payload_rejected(client):
 @pytest.mark.asyncio
 async def test_forecast_requires_history(client):
     response = client.get("/api/forecast/pageviews", params={"site_id": "missing"})
-    assert response.status_code == 204
+    assert response.status_code == 200
+    assert response.json()["status"] == "insufficient_history"
+    assert response.json()["forecast"] == []
+    assert response.json()["observed_days"] == 0
 
 
 @pytest.mark.asyncio
@@ -1731,8 +1735,10 @@ async def test_forecast_response_hides_stale_or_untrained_forecasts(client):
     untrained = client.get("/api/forecast/pageviews", params={"site_id": site_id})
     stale = client.get("/api/forecast/sessions", params={"site_id": site_id})
 
-    assert untrained.status_code == 204
-    assert stale.status_code == 204
+    for response in (untrained, stale):
+        assert response.status_code == 200
+        assert response.json()["status"] == "stale"
+        assert response.json()["forecast"] == []
 
 
 @pytest.mark.asyncio
@@ -1763,13 +1769,146 @@ async def test_solo_blocks_advanced_forecast_metrics(client):
     assert "Upgrade to Standard" in blocked.json()["detail"]
 
     allowed = client.get("/api/forecast/pageviews", params={"site_id": site_id})
-    assert allowed.status_code == 204
+    assert allowed.status_code == 200
+    assert allowed.json()["status"] == "insufficient_history"
 
 
 def test_non_negative_forecast_interval_preserves_valid_bounds():
     assert _non_negative_forecast_interval(12.0, -8.0, 20.0) == (12.0, 0.0, 20.0)
     assert _non_negative_forecast_interval(-5.0, -10.0, -1.0) == (0.0, 0.0, 0.0)
     assert _non_negative_forecast_interval(5.0, 8.0, 3.0) == (5.0, 5.0, 5.0)
+
+
+def test_forecast_calendar_preserves_explicit_zero_but_never_invents_missing_days():
+    from app.scheduler.prophet_job import _daily_dataframe
+    frame = _daily_dataframe([
+        {"ds": date(2026, 1, 1), "y": 4},
+        {"ds": date(2026, 1, 1), "y": 6},
+        {"ds": date(2026, 1, 3), "y": 0},
+        {"ds": date(2026, 2, 1), "y": 10},
+    ])
+    assert frame.to_dict("records") == [
+        {"ds": date(2026, 1, 1), "y": 10},
+        {"ds": date(2026, 1, 3), "y": 0},
+        {"ds": date(2026, 2, 1), "y": 10},
+    ]
+    # Pre-outage observations must not masquerade as a recent 28-day baseline.
+    old = [{"ds": date(2026, 1, 1) + timedelta(days=i), "y": 100} for i in range(28)]
+    scored = _with_anomaly_flags(_daily_dataframe([*old, {"ds": date(2026, 3, 1), "y": 1000}]))
+    assert not bool(scored.iloc[-1]["is_anomaly"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case, expected", [
+    ("sparse_import", "insufficient_history"),
+    ("recent_outage", "awaiting_data"),
+    ("explicit_zeros", "insufficient_signal"),
+    ("interior_gap", "pending"),
+])
+async def test_forecast_refresh_records_history_coverage(client, monkeypatch, case, expected):
+    from app.models import ForecastRefresh
+    from app.scheduler import prophet_job
+    site_id = f"forecast-coverage-{case}"
+    today = datetime.now(timezone.utc).date()
+    offsets = list(range(1, 81))
+    if case == "sparse_import":
+        offsets = offsets[::4]
+    elif case == "recent_outage":
+        offsets = list(range(4, 84))
+    elif case == "interior_gap":
+        offsets = [i for i in offsets if not 20 <= i <= 29]
+    for offset in offsets:
+        await _insert_dp_window(site_id=site_id, metric="pageviews", plan="free",
+                                value=0 if case == "explicit_zeros" else 10,
+                                window_start=datetime.combine(today - timedelta(days=offset), datetime.min.time(), timezone.utc))
+    before = client.get("/api/forecast/pageviews", params={"site_id": site_id}).json()
+    assert before["status"] == expected
+    assert before["observed_days"] == len(offsets)
+    assert before["missing_days"] == max(offsets) - min(offsets) + 1 - len(offsets)
+
+    async def skipped_training(*args, **kwargs):
+        assert case == "interior_gap"  # Other cases must never reach the model.
+        return None
+    monkeypatch.setattr(prophet_job, "train_prophet", skipped_training)
+    async with async_session_factory() as session:
+        assert await prophet_job.refresh_site_metric_forecast(session, site_id=site_id, metric="pageviews") is None
+    async with async_session_factory() as session:
+        saved = await session.get(ForecastRefresh, (site_id, "free", "pageviews"))
+        assert saved.status == ("insufficient_signal" if case == "interior_gap" else expected)
+        assert saved.observed_days == len(offsets)
+    after = client.get("/api/forecast/pageviews", params={"site_id": site_id}).json()
+    assert after["status"] == saved.status
+    assert after["attempted_at"]
+
+
+@pytest.mark.asyncio
+async def test_forecast_failed_refresh_is_durable_and_recovers(client, monkeypatch):
+    from app.models import ForecastRefresh
+    from app.scheduler import prophet_job
+    site_id = "forecast-failure-recovery"
+    today = datetime.now(timezone.utc).date()
+    for offset in range(1, 61):
+        await _insert_dp_window(site_id=site_id, metric="pageviews", plan="free", value=100,
+                                window_start=datetime.combine(today - timedelta(days=offset), datetime.min.time(), timezone.utc))
+    async def broken_training(*args, **kwargs):
+        raise RuntimeError("internal diagnostic must not reach the dashboard")
+    monkeypatch.setattr(prophet_job, "train_prophet", broken_training)
+    async with async_session_factory() as session:
+        with pytest.raises(RuntimeError):
+            await prophet_job.refresh_site_metric_forecast(session, site_id=site_id, metric="pageviews")
+    failed = client.get("/api/forecast/pageviews", params={"site_id": site_id})
+    assert failed.json()["status"] == "failed"
+    assert failed.json()["forecast"] == []
+    assert "internal diagnostic" not in failed.text
+
+    async def successful_training(session, **kwargs):
+        row = Forecast(site_id=site_id, plan="free", metric="pageviews", day=today,
+                       yhat=100, yhat_lower=80, yhat_upper=120, mape=0.1,
+                       trained_at=datetime.now(timezone.utc), has_anomaly=False, z_score=0)
+        session.add(row)
+        await session.commit()
+        return [row]
+    async def no_customer_alert(*args, **kwargs):
+        return None
+    monkeypatch.setattr(prophet_job, "train_prophet", successful_training)
+    monkeypatch.setattr(prophet_job, "notify_anomaly_if_needed", no_customer_alert)
+    async with async_session_factory() as session:
+        await prophet_job.refresh_site_metric_forecast(session, site_id=site_id, metric="pageviews")
+    ready = client.get("/api/forecast/pageviews", params={"site_id": site_id}).json()
+    assert ready["status"] == "ready"
+    assert ready["forecast"][0]["yhat"] == 100
+    async with async_session_factory() as session:
+        saved = await session.get(ForecastRefresh, (site_id, "free", "pageviews"))
+        assert saved.status == "ready"
+
+
+@pytest.mark.asyncio
+async def test_breakdown_comparisons_lookup_exact_labels_and_preserve_denominators(client):
+    site_id = "comparison-long-tail"
+    day = date(2026, 11, 1)
+    async with async_session_factory() as session:
+        session.add(ReducerWatermark(site_id=site_id, plan="free", day=day, reducer_version=REDUCER_VERSION,
+                                    status="success", raw_report_count=100, dp_window_count=1,
+                                    breakdown_rollup_count=55, reduced_at=datetime.now(timezone.utc)))
+        for index in range(1, 56):
+            session.add(BreakdownRollup(site_id=site_id, plan="free", day=day, dimension="sources",
+                                       label=f"source-{index}", metric="sessions", value=index,
+                                       hostname="", day_type="all"))
+        await session.commit()
+    params = {"site_id": site_id, "dimension": "sources", "start": str(day), "end": str(day), "limit": 50}
+    top = client.get("/api/breakdown", params=params).json()
+    assert top["truncated"]
+    assert "source-1" not in {row["label"] for row in top["rows"]}
+    requested = client.get("/api/breakdown", params={**params, "label": ["source-1", "new-source"]}).json()
+    assert requested["rows"][0]["value"] == 1
+    assert requested["total"] == top["total"] == sum(range(1, 56))
+    assert requested["matched_labels"] == ["source-1", "new-source"]
+    assert not requested["truncated"]
+    assert requested["coverage_complete"]
+    partial = client.get("/api/breakdown", params={**params, "start": str(day - timedelta(days=1))}).json()
+    assert not partial["coverage_complete"]
+    assert partial["total"] == top["total"]
+    assert client.get("/api/breakdown", params={**params, "label": [str(i) for i in range(51)]}).status_code == 422
 
 
 def test_forecast_anomaly_detection_excludes_spike_from_fit():

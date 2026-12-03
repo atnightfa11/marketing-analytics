@@ -33,6 +33,9 @@ export interface BreakdownComparisonContext {
   totalsByMetric: BreakdownMetricTotals;
   currentLabel?: string | null;
   comparisonLabel?: string | null;
+  status: "ready" | "loading" | "partial" | "unavailable";
+  matchedLabels?: string[] | null;
+  truncated?: boolean;
 }
 
 export interface ActiveFilter {
@@ -47,6 +50,9 @@ export interface BreakdownData {
   primaryMetric: BreakdownMetricKey;
   metricKeys: BreakdownMetricKey[];
   totalsByMetric: BreakdownMetricTotals;
+  coverageComplete?: boolean;
+  matchedLabels?: string[] | null;
+  truncated?: boolean;
 }
 
 export type BreakdownErrorMap = Partial<Record<BreakdownDimension, string>>;

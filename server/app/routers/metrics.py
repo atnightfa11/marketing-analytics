@@ -9,8 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..dashboard_auth import require_dashboard_auth
 from ..dependencies import get_site_plan, require_site_access
 from ..entitlements import filter_allowed_forecast_metrics, retention_cutoff_day
-from ..forecast_freshness import forecast_is_fresh
-from ..forecast_status import latest_forecasts_by_metric
+from ..forecast_status import forecast_state, latest_forecasts_by_metric, refreshes_by_metric
 from ..ldp.rr_decoder import confidence_interval, standard_error
 from ..models import DpWindow, get_session
 from ..report_history import published_plan_clause
@@ -131,8 +130,9 @@ async def get_metrics(
         latest_forecasts = await latest_forecasts_by_metric(
             session, site_id, plan, filter_allowed_forecast_metrics(plan, metric_map.keys())
         )
+        refreshes = await refreshes_by_metric(session, site_id, plan)
         for metric, forecast_row in latest_forecasts.items():
-            if metric in metric_map and forecast_is_fresh(forecast_row):
+            if metric in metric_map and forecast_state(forecast_row, refreshes.get(metric)) == "ready":
                 metric_map[metric].has_anomaly = bool(forecast_row.has_anomaly)
 
     conversion_totals = session_conversion_totals(rows) if include_conversion_rate else None
