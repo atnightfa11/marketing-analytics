@@ -10,8 +10,6 @@ import json
 import logging
 import re
 import secrets
-from collections import defaultdict
-from typing import DefaultDict
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
@@ -19,6 +17,8 @@ from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..config import TokenClaims, get_settings
+from ..client_ip import parse_ip_candidate as _parse_ip_candidate, resolve_client_ip
+from ..rate_limiting import EphemeralRateLimiter
 from ..entitlements import billing_record_for_site, effective_plan_for_record, normalize_plan, require_active_collection
 from ..hostnames import hostname_from_request_headers
 from ..maintenance import maybe_purge_expired_upload_tokens
@@ -34,7 +34,7 @@ except Exception:  # pragma: no cover - optional dependency
     maxminddb = None
 
 router = APIRouter(tags=["ingest"])
-rate_limiter: DefaultDict[tuple[str, str], list[float]] = defaultdict(list)
+rate_limiter = EphemeralRateLimiter()
 settings = get_settings()
 logger = logging.getLogger(__name__)
 _timezone_token_re = re.compile(r"^[A-Za-z0-9._/+:-]{1,64}$")
@@ -428,79 +428,6 @@ def _is_likely_bot_request(request: Request, user_agent: str) -> bool:
     return any(pattern in ua for pattern in patterns)
 
 
-def _parse_ip_candidate(raw_value: str | None) -> str | None:
-    if not isinstance(raw_value, str):
-        return None
-    candidate = raw_value.strip().strip('"')
-    if not candidate or candidate.lower() == "unknown":
-        return None
-
-    if candidate.startswith("[") and "]" in candidate:
-        candidate = candidate[1 : candidate.index("]")]
-
-    try:
-        return str(ipaddress.ip_address(candidate))
-    except ValueError:
-        pass
-
-    # IPv4 with port: 203.0.113.10:12345
-    if candidate.count(":") == 1 and "." in candidate:
-        host, _, maybe_port = candidate.rpartition(":")
-        if maybe_port.isdigit():
-            try:
-                return str(ipaddress.ip_address(host))
-            except ValueError:
-                return None
-    return None
-
-
-def _parse_forwarded_for(raw_value: str | None) -> str | None:
-    if not isinstance(raw_value, str):
-        return None
-    for candidate in raw_value.split(","):
-        parsed = _parse_ip_candidate(candidate)
-        if parsed:
-            return parsed
-    return None
-
-
-def _parse_forwarded_header(raw_value: str | None) -> str | None:
-    # RFC 7239: Forwarded: for=203.0.113.43;proto=https;by=203.0.113.44
-    if not isinstance(raw_value, str):
-        return None
-    for entry in raw_value.split(","):
-        parts = [segment.strip() for segment in entry.split(";") if segment.strip()]
-        for part in parts:
-            if not part.lower().startswith("for="):
-                continue
-            candidate = part.split("=", 1)[1].strip()
-            parsed = _parse_ip_candidate(candidate)
-            if parsed:
-                return parsed
-    return None
-
-
-def resolve_client_ip(request: Request) -> str:
-    direct_headers = ("CF-Connecting-IP", "True-Client-IP", "X-Real-IP")
-    for header in direct_headers:
-        parsed = _parse_ip_candidate(request.headers.get(header))
-        if parsed:
-            return parsed
-
-    parsed_xff = _parse_forwarded_for(request.headers.get("X-Forwarded-For"))
-    if parsed_xff:
-        return parsed_xff
-
-    parsed_forwarded = _parse_forwarded_header(request.headers.get("Forwarded"))
-    if parsed_forwarded:
-        return parsed_forwarded
-
-    parsed_client = _parse_ip_candidate(request.client.host if request.client else None)
-    if parsed_client:
-        return parsed_client
-    return "unknown"
-
-
 def derive_standard_session_key(
     *,
     site_id: str,
@@ -550,16 +477,10 @@ def derive_daily_visitor_key(
 
 
 def apply_rate_limit(site_id: str, ip: str, request: Request, plan: str):
-    now = dt.datetime.now(dt.timezone.utc).timestamp()
-    key = (site_id, ip)
-    events = rate_limiter[key]
-    events.append(now)
-    one_minute = now - 60
-    rate_limiter[key] = [ts for ts in events if ts >= one_minute]
     bucket_size = _rate_limit_bucket_for_plan(plan)
-    if len(rate_limiter[key]) > bucket_size:
+    if not rate_limiter.allow(site_id, ip, limit=bucket_size):
         counters = request.app.state.prometheus_counters
-        counters["requests_rate_limited_total"].labels(site_id=site_id, ip=ip).inc()
+        counters["requests_rate_limited_total"].labels(site_id=site_id).inc()
         raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="Rate limited")
 
 

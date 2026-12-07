@@ -22,9 +22,11 @@ from ..segment_rollups import (
     SEGMENT_DIMENSIONS,
     SEGMENT_METRICS,
     aggregate_reports_for_segments,
-    resolve_segment_grain,
     segment_key_from_filters,
+    SEGMENT_VERSION,
+    SUPPORTED_SEGMENT_GRAINS,
 )
+from ..segment_reporting import load_segments, parse_filters, resolve_query
 
 router = APIRouter(tags=["metrics"])
 settings = get_settings()
@@ -110,22 +112,6 @@ def _window_from_rollup(day: dt.date, metric: str, value: float) -> WindowAggreg
         ci80={"low": max(0.0, ci80_low), "high": max(0.0, ci80_high)},
         ci95={"low": max(0.0, ci95_low), "high": max(0.0, ci95_high)},
     )
-
-
-def _parse_segment_filter_params(filter_params: list[str] | None) -> tuple[tuple[str, str], tuple[str, ...], str]:
-    parsed: list[tuple[str, str]] = []
-    for filter_param in filter_params or []:
-        if ":" not in filter_param:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="segment filters must use dimension:value format",
-            )
-        dimension, value = filter_param.split(":", 1)
-        parsed.append((dimension, value))
-    try:
-        return resolve_segment_grain(parsed)
-    except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
 
 async def _aggregate_segment_rollups(
@@ -284,6 +270,15 @@ async def _aggregate_free_hostname(
     return windows
 
 
+@router.get("/aggregate/segment-capabilities")
+async def segment_capabilities(
+    site_id: str,
+    _auth_claims: dict | None = Depends(require_dashboard_auth),
+    _site_access: None = Depends(require_site_access),
+):
+    return {"version": SEGMENT_VERSION, "combinations": SUPPORTED_SEGMENT_GRAINS, "aliases": {"goal": "conversion_type"}}
+
+
 @router.get("/aggregate/segments", response_model=AggregateResponse)
 async def segment_aggregate(
     site_id: str,
@@ -305,42 +300,22 @@ async def segment_aggregate(
     if plan == "pro":
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="segment filters are not available for Pro sites yet")
 
-    normalized_filters, _dimensions, grain = _parse_segment_filter_params(filters)
+    normalized_filters = parse_filters(filters)
+    dimensions, grain = resolve_query(normalized_filters)
     all_days = set(_enumerate_days(start_day, end_day))
     if window == "live":
-        reduced_days: set[dt.date] = set()
-        raw_days = {today}
-    else:
-        reduced_days = await _successful_reduced_days(
-            session=session,
-            site_id=site_id,
-            plan=plan,
-            start_day=start_day,
-            end_day=end_day,
-        )
-        raw_days = all_days - reduced_days
-
-    windows = await _aggregate_segment_rollups(
-        session=session,
-        site_id=site_id,
-        plan=plan,
-        metric=metric,
-        reduced_days=reduced_days,
-        normalized_filters=normalized_filters,
-        grain=grain,
+        all_days &= {today}
+    result = await load_segments(
+        session=session, site_id=site_id, plan=plan, filters=normalized_filters,
+        dimensions=dimensions, grain=grain, days=all_days, today=today,
     )
-    windows.extend(
-        await _aggregate_raw_segments(
-            session=session,
-            site_id=site_id,
-            metric=metric,
-            raw_days=raw_days,
-            normalized_filters=normalized_filters,
-            grain=grain,
-        )
+    windows = [_window_from_rollup(day, metric, sum(metrics.get(metric, 0) for metrics in rows.values()))
+               for day, rows in sorted(result.days.items())]
+    return AggregateResponse(
+        site_id=site_id, metric=metric, windows=windows, segment_version=SEGMENT_VERSION,
+        coverage_complete=result.complete, unavailable_days=result.unavailable_days,
+        provisional_days=result.provisional_days,
     )
-    windows.sort(key=lambda entry: entry.window_start)
-    return AggregateResponse(site_id=site_id, metric=metric, windows=windows)
 
 
 async def _successful_reduced_days(

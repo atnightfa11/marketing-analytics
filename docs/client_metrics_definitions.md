@@ -16,7 +16,7 @@ This document defines how API/dashboard metrics are calculated for all plan tier
   - Solo/internal `free`: rolling visits split after `SESSION_WINDOW_MINUTES` of inactivity, using the same daily server-derived identity as Standard, without aggregate DP noise.
   - Standard: the same rolling visits and daily server-derived `standard-id-v3` HMAC as Solo. New publications use observed counts without added DP noise. Historical Standard days retain their original publication method; see the transition below.
   - Pro: frozen, disabled LDP estimate path from `sessions` randomized-response reports; not a launch offering.
-- `uniques` / dashboard `Visitors`: reduced estimate from daily presence events. Solo and Standard use a daily `standard-id-v3` HMAC for dedupe. The HMAC input includes site/reporting-day, request IP prefix, full User-Agent, and a browser/edge timezone hint when available. Raw IP and raw User-Agent are used transiently and are not persisted. Multi-day visitor totals sum daily visitors, not deduplicated people over the entire range.
+- `uniques` / dashboard `Visitors`: reduced estimate from daily presence events. Solo and Standard use a daily `standard-id-v3` HMAC for dedupe. The HMAC input includes site/reporting-day, request IP prefix, full User-Agent, and a browser/edge timezone hint when available. Raw IP and raw User-Agent are processed transiently rather than copied into analytics rows. Operational state and infrastructure logs have separate boundaries described in the privacy data contract. Multi-day visitor totals sum daily visitors, not deduplicated people over the entire range.
 - `conversions`: sum of reduced `conversions` events.
 - `conversion_rate`: sessions containing at least one accepted `conversions` event divided by observed sessions in the same reporting windows. The API returns a fraction (0.10 = 10%), not conversions per session. See the coverage rules below.
 - `revenue`: sum of reduced `revenue` events.
@@ -25,7 +25,7 @@ Dashboard-derived engagement metrics:
 
 - `avg_pages_per_visit`: `pageviews / sessions`
 - `bounce_rate`: `bounced_sessions / sessions`. A bounce has exactly one pageview and no conversion or revenue interaction within that visit. A form submission on a single page is not a bounce. Bookkeeping presence/session signals do not count as engagement.
-- `visit_duration`: `visit_duration_seconds / sessions`. Duration is the time from the first to the last measured pageview/conversion/revenue interaction in each visit, split after 30 minutes of inactivity by default. There is no inferred time after the final interaction and no heartbeat-based active-time measurement. A single-interaction visit contributes zero seconds. Older raw rows without event timestamps fall back to server receipt timestamps. Site KPI and segment rollups share this calculation.
+- `visit_duration`: `visit_duration_seconds / sessions`. Duration is the time from the first to the last measured pageview/conversion/revenue interaction in each visit, split after 30 minutes of inactivity by default. There is no inferred time after the final interaction and no heartbeat-based active-time measurement. A single-interaction visit contributes zero seconds. Older raw rows without event timestamps fall back to server receipt timestamps. Segment engagement uses the same helper over the matching visit context, not just events on the selected page or of the selected conversion type. It is visit duration, not time spent on that page.
 
 These engagement corrections apply to newly reduced days and rebuildable retained raw days. Purged history keeps its previously published values; it cannot be recomputed exactly.
 
@@ -96,6 +96,7 @@ Primary GA4 reference: [Google Analytics dimensions and metrics](https://support
   - `start`, `end` (optional ISO dates; if omitted, defaults to last 30 days)
   - `limit` (optional, default `10`)
   - `hostname` (optional exact host filter, for subdomain/site-section views)
+  - `filter` (optional repeated `dimension:value` selections): applies the same AND scope as `/api/aggregate/segments`, including to full totals and exact-label comparisons. The requested breakdown requires a stored combination of the active dimensions plus the breakdown dimension.
   - `day_type` (optional for `hour_of_day`/`day_of_week`; `all`, `weekday`, or `weekend`)
   - `label` (optional repeated exact labels, at most 50, each at most 500 characters): retrieve the visible rows for comparison even when they are outside the other period's top N. This selects rows, not the totals denominator.
 
@@ -129,7 +130,7 @@ Current caveats:
 - Existing historical data may show `Unknown` for device/country until new traffic is ingested.
 - Historical import rows are excluded from breakdown dimensions.
 - Breakdown rollups are aggregate reporting tables, not raw event storage. They preserve low-dimensional counts by day for customer-facing reporting.
-- Time-parting (`hour_of_day`, `day_of_week`) has a minimum range guard:
+- Unfiltered time-parting (`hour_of_day`, `day_of_week`) has a minimum range guard:
   - minimum selected range: 7 days
   - `day_type=weekday` and `day_type=weekend` filter rows before aggregation.
 - Low-dimensional breakdown rows are not hidden behind k-threshold suppression gates.
@@ -137,13 +138,20 @@ Current caveats:
 
 ## Segment filters
 
-- Endpoint: `GET /api/aggregate/segments`
-- Serving path: reduced `segment_rollups` when available; raw fallback only for unreduced windows.
-- Purpose: exact KPI/trend values for supported dashboard filters, replacing the previous dashboard-only share multiplier.
+- Endpoints: `GET /api/aggregate/segments` for KPI/trends; `GET /api/breakdown?filter=...` for dimension tables. `GET /api/aggregate/segment-capabilities` returns the version, supported dimension sets, and aliases. All endpoints require dashboard/site authorization.
+- Serving path: current-version, coverage-certified `segment_rollups` for reduced days. Bounded raw fallback is allowed only for days without a successful publication, and remains provisional. Old successful publications are never silently rescanned. A worker rebuild is required while their complete raw rows still exist.
+- Purpose: matching counts, never site totals multiplied by dimension shares. Filters propagate to all supported tables and comparisons. Unsupported panels explicitly report unavailable rather than showing unfiltered counts.
 - Supported dimensions: `hostname`, `channel`, `source`, `source_medium`, `campaign`, `content`, `term`, `country`, `device`, `page`, `conversion_type` (`goal` is accepted as a dashboard alias for `conversion_type`).
-- Supported combinations are intentionally finite and low-dimensional. Common product cases such as `channel + country`, `source_medium + country + device`, `source_medium + campaign + country`, and `channel + country + device + conversion_type` are stored durably; hostname can combine with the same supported filter grains. Arbitrary ad hoc combinations should wait for a warehouse/ClickHouse decision.
-- Segment rollups dedupe `sessions` and dashboard `Visitors` during reduction using the same short-lived HMAC markers used for KPI windows, then persist only aggregate values.
-- Segment forecasts are not generated ad hoc. When a segment filter is active, the dashboard hides site-level forecasts instead of scaling them.
+- Supported combinations remain finite. Source + country + device, their page/conversion drilldowns, and common source/channel/source-medium/campaign combinations are stored explicitly; hostname can combine with each supported base grain. Capabilities drive selectable dashboard combinations. Unsupported API selections fail with 400; unsupported breakdown expansions return `status=unsupported` and no rows. No OR/NOT/contains or several values of one dimension.
+- Version `segments-v2` counts full inactivity sessions before selection. Each matching session is counted once per segment; visitors are deduplicated within each day/segment. Longer ranges sum daily visitors. Overlapping page/type memberships must not be summed to reconstruct coarser visitors or sessions; queries read their exact stored grain.
+- Acquisition is first-touch within the reconstructed session, preferring the earliest session-start signal and falling back to the first event. Hostname/country/device constrain matching event context within that session. A hostname filter does not turn a gap between events on that host into another session.
+- A page filter selects visits containing that page in the selected context. Pageviews count only that page; conversions/revenue include actions from the matching visit context. Those actions are not necessarily on that page and are not proof of causation.
+- A conversion-type filter selects visits containing that type in the selected context. Pageviews include the matching visits; conversions/revenue count only the selected type. Multiple events of that type still count as multiple conversions, but only one session. Page + type requires both within the same context, not necessarily on the same event. Neither filter splits the session again.
+- `coverage_complete`, `unavailable_days`, `provisional_days`, and `segment_version` accompany segment responses. A covered day with no matching segment returns a known zero. Missing/old-version, unidentified, and aggregate-only import history is unavailable, not zero. Mixed live/import days are conservatively unavailable too. Current-day and unreduced raw results are provisional. Coverage describes retained evidence, not certainty that tracking captured every visit.
+- The dashboard keeps available chart dates but withholds whole-period KPIs/tables when filtered history is missing. Comparisons require complete non-provisional coverage. CSV exports include filter scope and day coverage, with blank actuals for missing days. Selected dates do not shrink to available data.
+- Segment forecasts are not generated ad hoc: site-wide forecasts, anomaly Insights, and target pacing are withheld for filtered views, including CSV forecasts. Notes remain site/date annotations. Filtered hourly dayparting is unavailable; the API can group covered daily segments by weekday, but the combined dashboard timing panel is withheld when its hourly part is unavailable.
+
+See the [filtering release](release_2026_12_07_filtering.md) for migration and retained-history rebuild requirements. Already-purged events cannot reconstruct corrected session relationships; their unfiltered KPI and breakdown history remains intact.
 
 Quality notes:
 
@@ -176,10 +184,10 @@ Insights are deterministic summaries derived from the selected KPI period, its c
 
 ## Privacy/data handling summary
 
-- No cookies required.
-- No raw IP/UA/referrer persistence.
-- Standard processing uses a rotating server-side HMAC from site/day scope, request IP prefix, transient full User-Agent, and optional timezone hint. Sessions are split by rolling inactivity gaps; the raw IP and User-Agent are discarded.
-- Pro remains zero-access local-DP path (no server-side HMAC stitching for Pro).
+- No visitor tracking cookies or persistent browser identifiers; dashboard login uses a separate authentication cookie.
+- Raw request IP/UA and full referrer URLs are not intended analytics fields. Infrastructure logs and customer-entered IP-block rules are separate from analytics retention.
+- Solo and Standard processing use a rotating server-side HMAC from site/day scope, request IP prefix, transient full User-Agent, and optional timezone hint. Sessions are split by rolling inactivity gaps. The December 3 monitoring/rate-limit hardening does not change that formula or secret.
+- Pro/LDP remains frozen and disabled as a commercial offering.
 - Origin checks enforced at token bootstrap and ingest.
 - Upload tokens are short-lived.
 - Site keys are hashed at rest.

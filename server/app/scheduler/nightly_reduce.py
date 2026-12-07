@@ -16,7 +16,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..breakdown_logic import (
     BREAKDOWN_DIMENSIONS,
-    BREAKDOWN_REPORT_KINDS,
     TIME_PARTING_DIMENSIONS,
     TIME_PARTING_STORAGE_DAY_TYPES,
     aggregate_reports_for_breakdown,
@@ -36,7 +35,7 @@ from ..models import (
     SegmentRollup,
     SiteEpsilonLog,
 )
-from ..segment_rollups import aggregate_reports_for_segments
+from ..segment_rollups import SEGMENT_VERSION, aggregate_reports_for_segments, segment_history_complete
 from ..publication_mechanisms import (
     ENGAGEMENT_METRICS,
     LEGACY_OBSERVED_V1,
@@ -386,13 +385,12 @@ async def _replace_breakdown_rollups(
     now = dt.datetime.now(dt.timezone.utc)
     for hostname_scope, hostname_filter in hostname_scopes:
         for dimension in BREAKDOWN_DIMENSIONS:
-            dimension_reports = [report for report in reports if report.kind in BREAKDOWN_REPORT_KINDS[dimension]]
             storage_day_types = (
                 TIME_PARTING_STORAGE_DAY_TYPES if dimension in TIME_PARTING_DIMENSIONS else ("all",)
             )
             for day_type in storage_day_types:
                 buckets = aggregate_reports_for_breakdown(
-                    reports=dimension_reports,
+                    reports=reports,
                     dimension=dimension,
                     site_timezone=site_timezone,
                     hostname_filter=hostname_filter,
@@ -492,6 +490,8 @@ async def _mark_reducer_success(
     raw_report_count: int,
     dp_window_count: int,
     breakdown_rollup_count: int,
+    segment_rollup_count: int,
+    segment_coverage_complete: bool,
     reduced_at: dt.datetime,
     publication_mechanism: str,
 ) -> None:
@@ -511,6 +511,9 @@ async def _mark_reducer_success(
         existing.raw_report_count = raw_report_count
         existing.dp_window_count = dp_window_count
         existing.breakdown_rollup_count = breakdown_rollup_count
+        existing.segment_version = SEGMENT_VERSION
+        existing.segment_rollup_count = segment_rollup_count
+        existing.segment_coverage_complete = segment_coverage_complete
         existing.reduced_at = reduced_at
         existing.raw_purged_at = None
         existing.error = None
@@ -527,6 +530,9 @@ async def _mark_reducer_success(
             raw_report_count=raw_report_count,
             dp_window_count=dp_window_count,
             breakdown_rollup_count=breakdown_rollup_count,
+            segment_version=SEGMENT_VERSION,
+            segment_rollup_count=segment_rollup_count,
+            segment_coverage_complete=segment_coverage_complete,
             reduced_at=reduced_at,
             raw_purged_at=None,
             error=None,
@@ -553,6 +559,8 @@ async def purge_reduced_raw_reports(
                 ReducerWatermark.raw_purged_at.is_(None),
                 ReducerWatermark.dp_window_count > 0,
                 ReducerWatermark.breakdown_rollup_count > 0,
+                ReducerWatermark.segment_version == SEGMENT_VERSION,
+                ReducerWatermark.segment_rollup_count.is_not(None),
                 ReducerWatermark.reduced_at <= cutoff,
             )
         )
@@ -579,7 +587,11 @@ async def purge_reduced_raw_reports(
             BreakdownRollup.site_id == watermark.site_id, BreakdownRollup.plan == watermark.plan,
             BreakdownRollup.day == watermark.day,
         ))
-        if stored_windows != watermark.dp_window_count or stored_breakdowns != watermark.breakdown_rollup_count:
+        stored_segments = await session.scalar(select(func.count()).select_from(SegmentRollup).where(
+            SegmentRollup.site_id == watermark.site_id, SegmentRollup.plan == watermark.plan,
+            SegmentRollup.day == watermark.day,
+        ))
+        if stored_windows != watermark.dp_window_count or stored_breakdowns != watermark.breakdown_rollup_count or stored_segments != watermark.segment_rollup_count:
             continue
         late_raw = (
             await session.execute(
@@ -641,6 +653,7 @@ async def unreduced_recent_raw_days(
                 ReducerWatermark.day,
                 ReducerWatermark.reduced_at,
                 ReducerWatermark.raw_purged_at,
+                ReducerWatermark.segment_version,
             ).where(
                 ReducerWatermark.reducer_version == REDUCER_VERSION,
                 ReducerWatermark.status == "success",
@@ -651,8 +664,8 @@ async def unreduced_recent_raw_days(
         )
     ).all()
     success_map = {
-        (site_id, day): (reduced_at, raw_purged_at)
-        for site_id, plan, day, reduced_at, raw_purged_at in success_rows
+        (site_id, day): (reduced_at, raw_purged_at, segment_version)
+        for site_id, plan, day, reduced_at, raw_purged_at, segment_version in success_rows
     }
 
     missing_days: set[dt.date] = set()
@@ -661,8 +674,8 @@ async def unreduced_recent_raw_days(
         if watermark_state is None:
             missing_days.add(day)
             continue
-        reduced_at, raw_purged_at = watermark_state
-        if raw_purged_at is None and latest_raw_received_at > reduced_at:
+        reduced_at, raw_purged_at, segment_version = watermark_state
+        if raw_purged_at is None and (latest_raw_received_at > reduced_at or segment_version != SEGMENT_VERSION):
             missing_days.add(day)
 
     return sorted(missing_days)
@@ -871,6 +884,7 @@ async def _reduce_site_day(
         )
 
     breakdown_counts_by_site_day: dict[tuple[str, str, dt.date], int] = defaultdict(int)
+    segment_counts_by_site_day: dict[tuple[str, str, dt.date], int] = {}
     segment_count = 0
     for (site_id, plan, day), reports_for_day in raw_reports_by_site_day.items():
         breakdown_counts_by_site_day[(site_id, plan, day)] = await _replace_breakdown_rollups(
@@ -881,13 +895,14 @@ async def _reduce_site_day(
             reports=reports_for_day,
             site_timezone=site_timezones.get(site_id, "UTC"),
         )
-        segment_count += await _replace_segment_rollups(
+        segment_counts_by_site_day[(site_id, plan, day)] = await _replace_segment_rollups(
             session,
             site_id=site_id,
             plan=plan,
             day=day,
             reports=reports_for_day,
         )
+        segment_count += segment_counts_by_site_day[(site_id, plan, day)]
 
     # Pro LDP path
     ldp_reports = (
@@ -956,6 +971,8 @@ async def _reduce_site_day(
             raw_report_count=raw_report_count,
             dp_window_count=await _count_dp_windows_for_day(session, site_id=site_id, plan=plan, day=day),
             breakdown_rollup_count=breakdown_counts_by_site_day.get((site_id, plan, day), 0),
+            segment_rollup_count=segment_counts_by_site_day.get((site_id, plan, day), 0),
+            segment_coverage_complete=segment_history_complete(raw_reports_by_site_day[(site_id, plan, day)]),
             reduced_at=reduced_at,
             publication_mechanism=mechanism,
         )

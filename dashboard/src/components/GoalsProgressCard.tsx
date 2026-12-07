@@ -19,7 +19,8 @@ export const GoalsProgressCard: FC<{
   dayCount: number;
   rangeLabel: string;
   siteId: string;
-}> = ({ goals, values, dayCount, rangeLabel, siteId }) => (
+  unavailableReason?: string;
+}> = ({ goals, values, dayCount, rangeLabel, siteId, unavailableReason }) => (
   <div className="min-h-[280px] rounded-lg border border-[var(--color-border-subtle)] bg-white p-5 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
     <div className="mb-4 flex items-start justify-between gap-2">
       <div className="text-[15px] font-semibold text-[#1F2937]" style={fontBody}>
@@ -33,7 +34,9 @@ export const GoalsProgressCard: FC<{
         + Add goal
       </a>
     </div>
-    {goals.length === 0 ? (
+    {unavailableReason ? (
+      <div className="py-10 text-xs text-gray-400" style={fontBody}>{unavailableReason}</div>
+    ) : goals.length === 0 ? (
       <div className="py-10 text-xs text-gray-400" style={fontBody}>
         Goals set in Settings will show here with pacing against the selected period.
       </div>

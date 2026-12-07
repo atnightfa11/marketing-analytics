@@ -373,6 +373,10 @@ class BreakdownResponse(BaseModel):
     truncated: bool = False
     matched_labels: list[str] | None = None
     coverage_complete: bool = False
+    status: Literal["complete", "partial", "unavailable", "unsupported"] = "complete"
+    unavailable_days: list[dt.date] = Field(default_factory=list)
+    provisional_days: list[dt.date] = Field(default_factory=list)
+    reason: str | None = None
 
 
 class MetricStatistic(BaseModel):
@@ -428,6 +432,10 @@ class AggregateResponse(BaseModel):
     site_id: str
     metric: str
     windows: list[WindowAggregate]
+    coverage_complete: bool | None = None
+    unavailable_days: list[dt.date] = Field(default_factory=list)
+    provisional_days: list[dt.date] = Field(default_factory=list)
+    segment_version: str | None = None
 
 
 class ForecastPoint(BaseModel):

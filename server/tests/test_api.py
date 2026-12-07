@@ -23,6 +23,7 @@ os.environ["DASHBOARD_AUTH_SECRET"] = "test-dashboard-auth-secret"
 os.environ["DASHBOARD_AUTH_ALLOW_PLAINTEXT_DEV"] = "true"
 os.environ["SHUFFLE_MAX_DELAY_SECONDS"] = "0"
 os.environ["AUTO_CREATE_DB_SCHEMA"] = "true"
+os.environ["CLIENT_IP_SOURCE"] = "direct"
 os.environ["ALERT_WEBHOOK_TOKEN"] = "test-alert-token"
 # Effectively disable login throttling for the suite (many tests log in repeatedly
 # from the same TestClient IP). A dedicated test lowers this to verify the limiter.
@@ -63,6 +64,187 @@ from app.segment_rollups import SegmentKey, aggregate_reports_for_segments  # no
 from app.models import AccountUsage, ReducerRun, TokenNonce  # noqa: E402
 from app.usage_accounting import record_pageviews, usage_context  # noqa: E402
 from app.routers.upload_token import sign_claims  # noqa: E402
+
+
+def _continuous_visit(day, visitor="one", hostname="example.com"):
+    events = [(0, "sessions", "/pricing"), (0, "pageviews", "/pricing"),
+              (10, "conversions", "/thanks"), (20, "pageviews", "/other"),
+              (40, "pageviews", "/other"), (55, "conversions", "/thanks"),
+              (60, "pageviews", "/pricing")]
+    return [SimpleNamespace(kind=kind, day=day,
+        server_received_at=datetime.combine(day, datetime.min.time(), tzinfo=timezone.utc) + timedelta(hours=10, minutes=minute),
+        payload={"url": page, "conversion_type": "form_submit", "referrer_source": "google.com",
+                 "_hostname": hostname, "_country_code": "US", "_device_bucket": "mobile",
+                 "_visitor_day_hmac": visitor}) for minute, kind, page in events]
+
+
+def test_segments_use_full_visit_before_page_and_conversion_selection():
+    day = date(2026, 12, 1)
+    reports = _continuous_visit(day)
+    segments = aggregate_reports_for_segments(reports, max_gap_seconds=1800)
+    for grain, values, pageviews in [
+        ("page", {"page": "/pricing"}, 2),
+        ("conversion_type", {"conversion_type": "Form Submit"}, 4),
+        ("page+conversion_type", {"page": "/pricing", "conversion_type": "Form Submit"}, 2),
+        ("source+country+device", {"source": "Google", "country": "US", "device": "Mobile"}, 4),
+    ]:
+        metrics = segments[SegmentKey(grain=grain, **values)]
+        assert metrics["sessions"] == 1
+        assert metrics["uniques"] == 1
+        assert metrics["pageviews"] == pageviews
+        assert metrics["conversions"] == 2
+        assert metrics["visit_duration_seconds"] == 3600
+        assert metrics.get("bounced_sessions", 0) == 0
+    for dimension, label in [("pages", "/pricing"), ("conversions", "Form Submit"), ("sources", "Google")]:
+        buckets = aggregate_reports_for_breakdown(reports=reports, dimension=dimension, site_timezone="UTC")
+        assert buckets[label]["sessions"] == 1
+
+    # A genuine inactivity gap creates a second visit, not a second visitor.
+    later = _continuous_visit(day)
+    for report in later:
+        report.server_received_at += timedelta(hours=3)
+    segments = aggregate_reports_for_segments(reports + later, max_gap_seconds=1800, grains=[("page",)])
+    assert segments[SegmentKey(grain="page", page="/pricing")]["sessions"] == 2
+    assert segments[SegmentKey(grain="page", page="/pricing")]["uniques"] == 1
+
+
+def test_segment_membership_does_not_cross_hostname_contexts():
+    reports = _continuous_visit(date(2026, 12, 1))
+    for report in reports:
+        if report.kind == "conversions":
+            report.payload["_hostname"] = "shop.example.com"
+    segments = aggregate_reports_for_segments(reports, max_gap_seconds=1800)
+    assert SegmentKey(grain="hostname+page+conversion_type", hostname="example.com", page="/pricing", conversion_type="Form Submit") not in segments
+    assert segments[SegmentKey(grain="hostname", hostname="shop.example.com")]["sessions"] == 1
+
+
+@pytest.mark.asyncio
+async def test_imported_aggregates_never_become_zero_filter_history(client, monkeypatch):
+    site = "aggregate-only-filter-coverage"
+    day = date(2026, 12, 1)
+    await _set_site_plan(site, "standard")
+    for report in _continuous_visit(day):
+        await _insert_raw_report(site_id=site, kind=report.kind, payload=report.payload, day=day, server_received_at=report.server_received_at)
+    await _insert_raw_report(site_id=site, kind="pageviews", payload={"historical_import": True, "value": 100},
+                             day=day, server_received_at=datetime.combine(day, datetime.min.time(), tzinfo=timezone.utc))
+    monkeypatch.setattr(reduce_settings, "RAW_REPORT_PURGE_ENABLED", False)
+    params = {"site_id": site, "metric": "pageviews", "start": day.isoformat(), "end": day.isoformat(), "filter": "source:Google"}
+    assert client.get("/api/aggregate/segments", params=params).json()["unavailable_days"] == [day.isoformat()]
+    async with async_session_factory() as session:
+        await reduce_reports(session, start_day=day, end_day=day, site_id=site)
+    data = client.get("/api/aggregate/segments", params=params).json()
+    assert data["windows"] == [] and data["unavailable_days"] == [day.isoformat()]
+    table = client.get("/api/breakdown", params={**params, "dimension": "countries"}).json()
+    assert table["status"] == "unavailable" and table["rows"] == []
+
+
+def test_segment_capabilities_and_invalid_filters(client):
+    from app.segment_rollups import SUPPORTED_SEGMENT_GRAINS
+    response = client.get("/api/aggregate/segment-capabilities", params={"site_id": "filter-capabilities"})
+    assert response.status_code == 200
+    assert response.json()["combinations"] == [list(grain) for grain in SUPPORTED_SEGMENT_GRAINS]
+    assert len(SUPPORTED_SEGMENT_GRAINS) == len(set(SUPPORTED_SEGMENT_GRAINS))
+    for filters in [["country:US", "country:CA"], ["goal:Form Submit", "conversion_type:Form Submit"], ["content:banner", "term:lake"], ["invalid"]]:
+        params = [("site_id", "invalid-filters"), ("metric", "sessions"), ("dimension", "countries"), *(("filter", item) for item in filters)]
+        for path in ["/api/aggregate/segments", "/api/breakdown"]:
+            assert client.get(path, params=params).status_code == 400
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("plan", ["free", "standard"])
+async def test_filtered_dashboard_consistent_before_and_after_purge(client, monkeypatch, plan):
+    site = f"filter-consistency-{plan}"
+    day = date(2026, 12, 1)
+    await _set_site_plan(site, plan)
+    for report in _continuous_visit(day):
+        await _insert_raw_report(site_id=site, kind=report.kind, payload=report.payload,
+                                 day=day, server_received_at=report.server_received_at)
+    params = [("site_id", site), ("start", day.isoformat()), ("end", day.isoformat()),
+              ("filter", "source:Google"), ("filter", "country:US"), ("filter", "device:Mobile")]
+
+    def check(complete):
+        for metric, expected in [("pageviews", 4), ("sessions", 1), ("uniques", 1), ("conversions", 2)]:
+            response = client.get("/api/aggregate/segments", params=params + [("metric", metric)])
+            assert response.status_code == 200, response.text
+            assert response.json()["coverage_complete"] is complete
+            assert response.json()["unavailable_days"] == []
+            assert sum(row["value"] for row in response.json()["windows"]) == expected
+        for dimension, label, metric, expected in [("pages", "/pricing", "pageviews", 2),
+                ("conversions", "Form Submit", "conversions", 2), ("countries", "US", "sessions", 1),
+                ("channels", "Organic Search", "sessions", 1)]:
+            response = client.get("/api/breakdown", params=params + [("dimension", dimension)])
+            assert response.status_code == 200, response.text
+            data = response.json()
+            assert data["coverage_complete"] is complete
+            assert {row["label"]: row["metrics"][metric] for row in data["rows"]}[label] == expected
+        unavailable = client.get("/api/breakdown", params=params + [("dimension", "hour_of_day")]).json()
+        assert unavailable["status"] == "unsupported"
+        assert unavailable["rows"] == []
+
+    check(False)
+    monkeypatch.setattr(reduce_settings, "RAW_REPORT_RETENTION_HOURS", 0)
+    monkeypatch.setattr(reduce_settings, "FREE_RAW_PURGE_ENABLED", True)
+    async with async_session_factory() as session:
+        await reduce_reports(session, start_day=day, end_day=day, site_id=site)
+        assert not (await session.execute(select(RawReport).where(RawReport.site_id == site))).scalars().all()
+    check(True)
+    zero = client.get("/api/aggregate/segments", params=[(key, "source:Bing" if key == "filter" and value == "source:Google" else value) for key, value in params] + [("metric", "pageviews")]).json()
+    assert zero["coverage_complete"] is True
+    assert len(zero["windows"]) == 1 and zero["windows"][0]["value"] == 0
+    missing = client.get("/api/aggregate/segments", params=[(key, (day - timedelta(days=1)).isoformat() if key == "start" else value) for key, value in params] + [("metric", "pageviews")]).json()
+    assert missing["coverage_complete"] is False
+    assert missing["unavailable_days"] == [(day - timedelta(days=1)).isoformat()]
+    assert len(missing["windows"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_old_segment_history_is_not_certified_or_rescanned(client, monkeypatch):
+    site = "legacy-segment-coverage"
+    day = datetime.now(timezone.utc).date() - timedelta(days=1)
+    await _set_site_plan(site, "free")
+    for report in _continuous_visit(day):
+        await _insert_raw_report(site_id=site, kind=report.kind, payload=report.payload, day=day, server_received_at=report.server_received_at)
+    monkeypatch.setattr(reduce_settings, "RAW_REPORT_PURGE_ENABLED", False)
+    async with async_session_factory() as session:
+        await reduce_reports(session, start_day=day, end_day=day, site_id=site)
+        watermark = await session.scalar(select(ReducerWatermark).where(ReducerWatermark.site_id == site))
+        watermark.segment_version = None
+        watermark.segment_coverage_complete = False
+        await session.commit()
+        assert day in await unreduced_recent_raw_days(session, days=7)
+    params = {"site_id": site, "metric": "pageviews", "start": day.isoformat(), "end": day.isoformat(), "filter": "source:Google"}
+    data = client.get("/api/aggregate/segments", params=params).json()
+    assert data["windows"] == [] and data["unavailable_days"] == [day.isoformat()]
+    async with async_session_factory() as session:
+        await reduce_reports(session, start_day=day, end_day=day, site_id=site)
+    assert client.get("/api/aggregate/segments", params=params).json()["coverage_complete"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("damage", ["version", "count", "missing_row"])
+async def test_purge_requires_reconciled_current_segments(client, monkeypatch, damage):
+    site = f"segment-purge-guard-{damage}"
+    day = date(2026, 12, 1)
+    await _set_site_plan(site, "standard")
+    for report in _continuous_visit(day):
+        await _insert_raw_report(site_id=site, kind=report.kind, payload=report.payload, day=day, server_received_at=report.server_received_at)
+    monkeypatch.setattr(reduce_settings, "RAW_REPORT_PURGE_ENABLED", False)
+    async with async_session_factory() as session:
+        await reduce_reports(session, start_day=day, end_day=day, site_id=site)
+        watermark = await session.scalar(select(ReducerWatermark).where(ReducerWatermark.site_id == site))
+        if damage == "version":
+            watermark.segment_version = None
+        elif damage == "count":
+            watermark.segment_rollup_count += 1
+        else:
+            row = await session.scalar(select(SegmentRollup).where(SegmentRollup.site_id == site))
+            await session.delete(row)
+        await session.commit()
+        monkeypatch.setattr(reduce_settings, "RAW_REPORT_PURGE_ENABLED", True)
+        monkeypatch.setattr(reduce_settings, "RAW_REPORT_RETENTION_HOURS", 0)
+        await purge_reduced_raw_reports(session)
+        assert (await session.execute(select(RawReport).where(RawReport.site_id == site))).scalars().all()
+        assert watermark.raw_purged_at is None
 
 
 @pytest.mark.parametrize("events, expected", [
@@ -2580,7 +2762,7 @@ def test_daily_visitor_key_uses_ip_specificity_for_standard_id_v2():
     assert first != nearby
 
 
-def test_resolve_client_ip_prefers_proxy_headers():
+def test_resolve_client_ip_ignores_forwarded_headers_in_direct_mode():
     scope = {
         "type": "http",
         "http_version": "1.1",
@@ -2595,10 +2777,10 @@ def test_resolve_client_ip_prefers_proxy_headers():
         "scheme": "https",
     }
     request = Request(scope)
-    assert resolve_client_ip(request) == "203.0.113.44"
+    assert resolve_client_ip(request) == "172.16.0.10"
 
 
-def test_resolve_client_ip_parses_forwarded_header_and_ipv4_port():
+def test_resolve_client_ip_ignores_untrusted_forwarded_header():
     scope = {
         "type": "http",
         "http_version": "1.1",
@@ -2612,7 +2794,156 @@ def test_resolve_client_ip_parses_forwarded_header_and_ipv4_port():
         "scheme": "https",
     }
     request = Request(scope)
-    assert resolve_client_ip(request) == "198.51.100.22"
+    assert resolve_client_ip(request) == "172.16.0.10"
+
+
+@pytest.mark.parametrize("ip", ["203.0.113.44", "2001:db8::1"])
+def test_railway_client_ip_uses_only_single_edge_header(monkeypatch, ip):
+    monkeypatch.setattr(app_settings, "CLIENT_IP_SOURCE", "railway")
+    request = Request({"type": "http", "client": ("10.0.0.1", 1234), "headers": [
+        (b"x-real-ip", ip.encode()), (b"cf-connecting-ip", b"198.51.100.1"),
+        (b"true-client-ip", b"198.51.100.2"), (b"x-forwarded-for", b"198.51.100.3, 10.0.0.2"),
+        (b"forwarded", b"for=198.51.100.4"),
+    ]})
+    assert resolve_client_ip(request) == ip
+    identity = dict(site_id="identity-unchanged", day=date(2026, 12, 3),
+                    user_agent="Mozilla/5.0 review", timezone_hint="America/Chicago")
+    assert derive_daily_visitor_key(**identity, ip_value=resolve_client_ip(request)) == derive_daily_visitor_key(**identity, ip_value=ip)
+
+
+@pytest.mark.parametrize("headers", [
+    [], [(b"x-real-ip", b"invalid")], [(b"x-real-ip", b"203.0.113.1, 203.0.113.2")],
+    [(b"x-real-ip", b"203.0.113.1"), (b"x-real-ip", b"203.0.113.2")],
+    [(b"x-forwarded-for", b"203.0.113.1")],
+])
+def test_railway_client_ip_fails_without_valid_edge_header(monkeypatch, headers):
+    from fastapi import HTTPException
+    monkeypatch.setattr(app_settings, "CLIENT_IP_SOURCE", "railway")
+    request = Request({"type": "http", "client": ("10.0.0.1", 1234), "headers": headers})
+    with pytest.raises(HTTPException) as caught:
+        resolve_client_ip(request)
+    assert caught.value.status_code == 400
+
+
+@pytest.mark.parametrize("source, environment, expected", [
+    ("auto", None, "direct"), ("auto", "production", "railway"),
+    ("direct", "production", "direct"), ("railway", None, "railway"),
+])
+def test_client_ip_source_auto_is_runtime_configuration_not_request_headers(monkeypatch, source, environment, expected):
+    monkeypatch.setattr(app_settings, "CLIENT_IP_SOURCE", source)
+    monkeypatch.setattr(app_settings, "RAILWAY_ENVIRONMENT", None)
+    monkeypatch.setattr(app_settings, "RAILWAY_ENVIRONMENT_NAME", environment)
+    assert app_settings.client_ip_source() == expected
+
+
+def test_rate_limiter_has_opaque_keys_bounded_attempts_and_idle_expiry():
+    from app.rate_limiting import EphemeralRateLimiter
+    now = [0.0]
+    limiter = EphemeralRateLimiter(max_keys=2, clock=lambda: now[0])
+    assert limiter.allow("site", "203.0.113.44", limit=2)
+    assert limiter.allow("site", "203.0.113.44", limit=2)
+    for _ in range(100):
+        assert not limiter.allow("site", "203.0.113.44", limit=2)
+    assert "203.0.113.44" not in repr(limiter._buckets)
+    assert all(isinstance(key, bytes) and len(key) == 32 for key in limiter._buckets)
+    assert max(len(bucket.events) for bucket in limiter._buckets.values()) == 3
+    assert limiter.allow("other-site", "203.0.113.44", limit=2)
+    # Saturation must not evict an active key and allow its rate limit to reset.
+    assert not limiter.allow("new-site", "203.0.113.45", limit=2)
+    assert len(limiter) == 2
+    assert not limiter.allow("site", "203.0.113.44", limit=2)
+    now[0] = 61
+    limiter.cleanup()
+    assert len(limiter) == 0
+    assert limiter.allow("site", "203.0.113.44", limit=2)
+
+
+def test_rate_limiter_sliding_window_and_instance_separation():
+    from app.rate_limiting import EphemeralRateLimiter
+    now = [0.0]
+    first = EphemeralRateLimiter(clock=lambda: now[0])
+    second = EphemeralRateLimiter(clock=lambda: now[0])
+    assert first.allow("203.0.113.44", limit=2)
+    assert second.allow("203.0.113.44", limit=2)
+    assert set(first._buckets) != set(second._buckets)
+    now[0] = 30
+    assert first.allow("203.0.113.44", limit=2)
+    now[0] = 59
+    assert not first.allow("203.0.113.44", limit=2)
+    now[0] = 61
+    assert not first.allow("203.0.113.44", limit=2)  # Attempts at 30, 59, 61.
+    now[0] = 122
+    assert first.allow("203.0.113.44", limit=2)
+
+
+@pytest.mark.asyncio
+async def test_idle_rate_limit_cleanup_runs_without_new_requests(monkeypatch):
+    from app import rate_limiting
+    now = [0.0]
+    limiter = rate_limiting.EphemeralRateLimiter(clock=lambda: now[0])
+    limiter.allow("203.0.113.44", limit=1)
+    monkeypatch.setattr(rate_limiting, "CLEANUP_INTERVAL_SECONDS", 0.001)
+    now[0] = 61
+    task = asyncio.create_task(rate_limiting.cleanup_rate_limiters_periodically())
+    try:
+        for _ in range(100):
+            if len(limiter) == 0:
+                break
+            await asyncio.sleep(0.001)
+        assert len(limiter) == 0
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+
+def test_rate_limit_monitoring_does_not_export_ip(monkeypatch):
+    from fastapi import HTTPException
+    from prometheus_client import generate_latest
+    from app.rate_limiting import EphemeralRateLimiter
+    monkeypatch.setattr(shuffle_router, "rate_limiter", EphemeralRateLimiter())
+    monkeypatch.setattr(shuffle_router.settings, "FREE_RATE_LIMIT_BUCKET_PER_MIN", 1)
+    request = Request({"type": "http", "headers": [], "app": app})
+    shuffle_router.apply_rate_limit("no-ip-metric", "203.0.113.44", request, "free")
+    with pytest.raises(HTTPException) as caught:
+        shuffle_router.apply_rate_limit("no-ip-metric", "203.0.113.44", request, "free")
+    assert caught.value.status_code == 429
+    metric = app.state.prometheus_counters["requests_rate_limited_total"]
+    assert metric._labelnames == ("site_id",)
+    text = generate_latest().decode()
+    assert 'requests_rate_limited_total{site_id="no-ip-metric"} 1.0' in text
+    assert "203.0.113.44" not in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("plan", ["free", "standard"])
+async def test_ingest_hardening_preserves_daily_identity_and_raw_dimensions(client, monkeypatch, plan):
+    monkeypatch.setattr(app_settings, "CLIENT_IP_SOURCE", "railway")
+    monkeypatch.setattr(shuffle_router, "_lookup_country_by_ip", lambda ip: "US" if ip == "203.0.113.44" else "CA")
+    site_id = f"ip-hardening-{plan}"
+    await _set_site_plan(site_id, plan)
+    timestamp = datetime.now(timezone.utc)
+    user_agent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_4 like Mac OS X) Mobile/15E148"
+    response = client.post("/api/collect", headers={**COLLECT_HEADERS, "X-Real-IP": "203.0.113.44",
+        "CF-Connecting-IP": "198.51.100.2", "User-Agent": user_agent, "Origin": "https://example.com"}, json={
+        "site_id": site_id, "server_received_at": timestamp.isoformat(), "reports": [{
+            "site_id": site_id, "kind": "pageviews", "client_timestamp": timestamp.isoformat(),
+            "epsilon_used": 0, "sampling_rate": 1,
+            "payload": {"url": "/pricing", "utm_source": "google", "utm_medium": "organic"},
+        }],
+    })
+    assert response.status_code == 202, response.text
+    async with async_session_factory() as session:
+        row = await session.scalar(select(RawReport).where(RawReport.site_id == site_id))
+        assert row.payload["_visitor_day_hmac"] == derive_daily_visitor_key(
+            site_id=site_id, day=row.day, ip_value="203.0.113.44", user_agent=user_agent)
+        assert row.payload["_identity_hmac_version"] == STANDARD_ID_VERSION
+        assert row.payload["_country_code"] == "US"
+        assert row.payload["_device_bucket"] == "mobile"
+        assert row.payload["_hostname"] == "example.com"
+        assert row.payload["url"] == "/pricing"
+        assert row.payload["utm_source"] == "google"
+        assert "203.0.113.44" not in str(row.payload)
 
 
 def test_derive_country_code_prefers_country_header_over_ip_lookup(monkeypatch):
@@ -3247,10 +3578,12 @@ async def test_free_source_rollups_preserve_direct_and_organic_counts(client):
 
 
 @pytest.mark.asyncio
-async def test_segment_rollups_preserve_filtered_aggregates_after_raw_purge(client):
-    site_id = "site-segment-rollup-purge"
+@pytest.mark.parametrize("plan", ["free", "standard"])
+async def test_segment_rollups_preserve_filtered_aggregates_after_raw_purge(client, monkeypatch, plan):
+    site_id = f"site-segment-rollup-purge-{plan}"
     target_day = date(2026, 5, 9)
-    await _set_site_plan(site_id, "standard")
+    await _set_site_plan(site_id, plan)
+    monkeypatch.setattr(reduce_settings, "FREE_RAW_PURGE_ENABLED", True)
 
     cases = [
         ("direct-a", "visitor-direct-a", "direct", "direct", "US", "mobile", "/"),
@@ -3342,6 +3675,30 @@ async def test_segment_rollups_preserve_filtered_aggregates_after_raw_purge(clie
     )
     assert source_medium_response.status_code == 200
     assert sum(row["value"] for row in source_medium_response.json()["windows"]) == pytest.approx(3.0)
+
+    for metric in ("pageviews", "sessions", "uniques"):
+        for filters, expected in ((["source:Google"], 4), (["source:Google", "country:US"], 3)):
+            response = client.get("/api/aggregate/segments", params=[
+                ("site_id", site_id), ("metric", metric),
+                ("start", target_day.isoformat()), ("end", target_day.isoformat()),
+                *(("filter", value) for value in filters),
+            ])
+            assert response.status_code == 200, response.text
+            assert sum(row["value"] for row in response.json()["windows"]) == expected
+
+    # Common source/country/device drilldowns now have their own exact grain.
+    response = client.get("/api/aggregate/segments", params=[
+        ("site_id", site_id), ("metric", "uniques"),
+        ("start", target_day.isoformat()), ("end", target_day.isoformat()),
+        ("filter", "source:Google"), ("filter", "country:US"), ("filter", "device:Mobile"),
+    ])
+    assert response.status_code == 200
+    assert sum(row["value"] for row in response.json()["windows"]) == 3
+    response = client.get("/api/aggregate/segments", params=[
+        ("site_id", site_id), ("metric", "uniques"), ("filter", "content:banner"), ("filter", "term:lake"),
+    ])
+    assert response.status_code == 400
+    assert "combination is not available" in response.json()["detail"]
 
 
 def test_acquisition_breakdowns_use_utm_and_paid_click_signals():
@@ -3779,6 +4136,7 @@ async def test_unreduced_recent_raw_days_skips_successful_watermarks(client):
                     plan="standard",
                     day=reduced_day,
                     reducer_version="rollups-v1",
+                    segment_version="segments-v2",
                     status="success",
                     raw_report_count=1,
                     dp_window_count=1,
@@ -4529,7 +4887,8 @@ async def test_site_ip_blocks_can_be_managed_from_settings(client):
 
 
 @pytest.mark.asyncio
-async def test_site_ip_block_drops_matching_ingest(client):
+async def test_site_ip_block_drops_matching_ingest(client, monkeypatch):
+    monkeypatch.setattr(app_settings, "CLIENT_IP_SOURCE", "railway")
     site_id = "site-ip-block-ingest"
     await _set_site_plan(site_id, "free")
     async with async_session_factory() as session:
@@ -4568,7 +4927,9 @@ async def test_site_ip_block_drops_matching_ingest(client):
         },
         headers={
             "Origin": "https://example.com",
-            "X-Forwarded-For": "203.0.113.25",
+            "X-Real-IP": "203.0.113.25",
+            "CF-Connecting-IP": "198.51.100.10",
+            "X-Forwarded-For": "198.51.100.10",
             "User-Agent": "Mozilla/5.0",
         },
     )

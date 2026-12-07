@@ -1,32 +1,31 @@
-# DPIA Summary and Privacy Notice Language
+# Privacy Implementation Notes And Notice Draft
 
-## Data Protection Impact Assessment (DPIA) Highlights
+These notes describe the code, not a completed DPIA, legal opinion, or certification. Deployment and infrastructure retention must be verified separately. The authoritative table-level boundary is the [privacy data contract](privacy_data_contract.md).
 
-- **Purpose**: Provide aggregate marketing KPIs, anomaly flags, and forecasts while minimizing visitor data collection. Privacy guarantees vary by plan and are enforced in the pipeline.
-- **Lawfulness**: Analytics relies on legitimate interests with strong privacy safeguards. No direct personal identifiers are stored server-side; transient request metadata is processed only to derive rotating `standard-id-v3` HMAC keys and coarse reporting dimensions.
-- **Data Minimization**: The SDK stores no cookies or persistent browser identifiers, honors browser privacy signals (DNT/GPC) by default, and strips attribution/click-id parameters (for example `utm_source`, `utm_campaign`, `gclid`, `msclkid`, `fbclid`) from tracked page URLs. Campaign/source/medium values are captured separately for aggregate attribution, and paid click-id values are not stored; only the click-id type is retained when needed for paid-channel classification. The backend stores only coarse dimensions (path, source bucket/domain, device, country, campaign labels) plus short-lived HMAC keys. Request IP and full User-Agent are used transiently as keyed HMAC inputs and immediately discarded; neither raw value is persisted. Sessions are split from event timestamps after the configured inactivity timeout. If edge geo headers are unavailable, the server may derive country from request IP using a local GeoIP database before discarding the IP.
-- **Tiered Privacy Controls**:
-  - Solo/internal `free`: raw aggregates computed from non-identifying payloads (no local DP).
-  - Standard: aggregate-noise DP controls are applied server-side to selected high-volume KPI releases where added noise still preserves useful reporting. Noisy traffic counts are deterministically projected into the valid order Pageviews >= Sessions >= Visitors; this post-processing does not weaken the DP guarantee. Breakdown panels and segment filters use aggregate rollups and are not described as dimension-level DP.
-  - Pro: local DP randomized response is applied client-side when the Pro path is enabled; only privatized bits reach the backend.
-- **Storage & Retention**: Reports are stored in Postgres. Raw batches are processing material and are purged after successful reducer watermarks plus the configured retention window (`RAW_REPORT_RETENTION_HOURS`, default 72). Solo/internal `free` raw purge is controlled by `FREE_RAW_PURGE_ENABLED` until verified in production. Solo serves 12 months of aggregate analytics history; Standard is intended for forever aggregate retention. KPI aggregates, breakdown rollups, segment rollups, and forecast outputs are durable analytics output retained per business requirements.
-- **Security Controls**:
-  - Short-lived HMAC-signed upload tokens (900s default) with registered `jti` revocation records.
-  - Replay protection via nonce (`jti`) tracking.
-  - Unified token bucket rate limiting per site and IP.
-  - HSTS and CSP enforced on API and dashboard.
-  - Structured audit logs for authentication failures.
-  - Site alert settings keep Slack webhook URLs write-only in dashboard APIs. Email alert recipients are stored per site and used only for anomaly notifications.
-- **Risk Mitigations**: Pro/LDP publishing guards require minimum report counts and SNR > 1.5 to suppress unusable randomized-response estimates. Forecasts require enough completed daily history to train, stale forecasts are not served, forecast values are clamped non-negative at the API boundary, and the dashboard shows `Building` instead of accuracy when recent backtests are not useful.
+## Implemented Collection Boundary
 
-## Privacy Notice Boilerplate
+- **Purpose:** aggregate marketing reports, anomaly detection, and forecasts. Privacy safeguards are a baseline, not a promise that one paid tier is anonymous.
+- **Visitor collection:** the SDK does not set visitor tracking cookies or persistent browser identifiers. It honors DNT/GPC by default; the December 3 IP-handling work does not change that behavior. Dashboard authentication uses a separate first-party HttpOnly cookie.
+- **Short-lived identity:** Solo and Standard use site/reporting-day-scoped `standard-id-v3` HMACs from transient IP/UA and optional timezone input. These are pseudonymous processing identifiers, not proof of anonymity. Daily output rotation does not imply daily destruction of the underlying persistent secret. Sessions use event timestamps and the configured inactivity timeout.
+- **Payload minimization:** page URLs exclude attribution/click-id parameters; attribution labels are captured separately. Paid click-id values are not intended stored fields. Raw request IP and full User-Agent are not copied into analytics rows. URL paths, campaign labels, custom event fields, and direct ingest payloads still require the payload-minimization review in the commercial readiness plan; do not assume all user-supplied text is non-identifying.
+- **Reporting:** new Solo and Standard days use `observed-v1`, without added DP noise or privacy-based display thresholds. Historical Standard days retain their recorded publication method. The DP/LDP machinery is frozen for possible future work, not offered or described as product-wide protection. Forecast intervals and statistical reliability gates are distinct from DP.
 
-> Valid collects privacy-first marketing analytics without visitor cookies, persistent browser identifiers, or cross-site tracking. By default, the SDK honors browser privacy signals such as Do Not Track (DNT) and Global Privacy Control (GPC), and excludes attribution/click-id parameters from tracked page URLs while retaining campaign/source/medium values separately for aggregate attribution. Standard uses short-lived raw processing material, aggregate reporting, and differential privacy controls for selected high-volume KPI metrics where accuracy remains useful. Reports are aggregated to provide KPIs, forecasts, and anomaly alerts. Tokens expire quickly, and durable analytics outputs avoid raw IP addresses, raw user agents, visitor IDs, and raw payload storage. You can disable analytics in your site settings at any time.
+## Operational Boundary
 
-## Public Claim Boundary
+- Request IP is transiently needed for identity, local country lookup where configured, IP-block checks, and abuse protection. The shared resolver uses configured ingress trust rather than arbitrary forwarded headers.
+- In-memory rate-limit keys are process-keyed digests, distinct from visitor HMACs, bounded and expired after the relevant inactivity window. Request limits are still per process; shared storage is required before relying on them across multiple API replicas.
+- The December 3 code removes IP labels from the rate-limit Prometheus counter. That does not remove historical scrapes or provider access logs. Review their actual retention and access controls independently; do not claim that no system anywhere stores IP addresses.
+- Customer-entered IP/CIDR exclusion rules, account details, alert email recipients, and billing records are separate operational data. They are not visitor analytics and have their own access/deletion requirements.
+- Short-lived signed upload tokens, origin checks, replay protection, tenant authorization, dashboard cookie/CSRF protections, and protected monitoring remain in place. Rate-limit state and telemetry are not inputs to visitor counts.
 
-Recommended Standard language:
+## Retention And Legal Review
 
-> Valid's Standard tier uses data minimization, aggregate reporting, and differential privacy controls for selected high-volume KPI metrics where added noise still preserves useful reporting.
+Raw analytics rows are processing material. Purge requires successful reduction and the configured retention window (`RAW_REPORT_RETENTION_HOURS`, default 72 hours after reduction). Solo/internal `free` additionally uses `FREE_RAW_PURGE_ENABLED`. Both plans retain durable aggregate history while subscribed; cancellation/deletion rules are separate. Copies in backups and monitoring can outlive primary raw rows and need explicit retention policies.
 
-Avoid claiming the whole dashboard is differentially private. Breakdown panels and segment filters currently use aggregate rollups, not a dimension-level DP mechanism.
+Cookie-free collection and HMAC pseudonymization do not by themselves establish a lawful basis, anonymity, or an exemption from consent requirements. Review actual purposes, jurisdiction, customer configuration, provider contracts, access logs, and backup policy before publishing legal claims. These notes do not change the SDK's DNT/GPC defaults.
+
+## Customer Notice Draft
+
+> Valid measures website activity without visitor tracking cookies or persistent browser identifiers. It uses transient request information to derive daily, site-scoped pseudonymous identifiers and coarse reporting dimensions. Short-lived processing records are reduced to aggregate reports and deleted under our retention policy. Reports support performance monitoring, forecasts, and anomaly alerts. By default, the tracking SDK honors Do Not Track and Global Privacy Control signals. Dashboard account, security, billing, and backup data are handled separately under their stated policies.
+
+This draft requires an approved retention schedule and legal review before publication. Do not market current Standard reporting as differentially private, promise irreversible anonymity, or describe the IP-handling patch as deleting existing monitoring/log history.

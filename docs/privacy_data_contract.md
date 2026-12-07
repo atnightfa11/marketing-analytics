@@ -28,7 +28,20 @@ This contract defines what each analytics table is allowed to contain and how it
 | `dashboard_notes` | Customer-authored context | Site, date, optional metric, note body, dashboard username, timestamps | Customer-controlled business context retention. Notes must not store raw visitor identifiers, raw payloads, IPs, User-Agent strings, or upload token IDs. |
 | `site_goals` | Customer-authored context | Site, metric, target, period, repeat cadence, dashboard usernames, timestamps | Customer-controlled performance target retention. Goals are business settings, not analytics events, and must not store raw visitor identifiers, raw payloads, IPs, User-Agent strings, or upload token IDs. |
 | `dashboard_site_access` | Security/operational data | Site ID, dashboard username, role, creator username, creation timestamp | Retain while access is active; delete when access is revoked. |
+| `site_ip_blocks` | Customer-configured security data | Explicitly entered IP/CIDR exclusions and labels, not observed visitor histories | Retain until the customer removes the rule or the site is deleted. This is separate from transient visitor-IP handling. |
 | `upload_tokens` / `token_nonce` | Security/operational data | Token revocation records and replay nonces | Tokens purge after expiry grace; nonces purge after short replay window. Never copy token IDs into analytics rollups. |
+
+## Transient Request And Monitoring State
+
+The December 3 IP-handling code removes raw IP labels from `requests_rate_limited_total`. The counter retains site-level totals; it is not an input to visitor or session counts. Already-scraped IP-labeled series are not erased by this change and must expire or be removed under the monitoring provider's retention policy. Infrastructure access logs are a separate retention surface, not covered by the analytics-table purge.
+
+Ingest, SDK bootstrap, login, signup, and password-recovery rate limiters use process-local keyed digests, with an independent random secret per limiter. These digests are operational pseudonyms, not the analytics HMAC, and never enter analytics tables. Attempt timestamps are bounded to the configured limit plus one. Each limiter accepts at most 10,000 active keys; at capacity, new keys are rejected rather than evicting active abuse protection. Limits remain per process, not shared across replicas.
+
+Inactive keys expire after their window: 60 seconds for ordinary request limits, one hour for the password-reset email limit. A background task removes expired keys every 30 seconds, including during idle traffic; expiration is also checked on use. Continued requests, including denied attempts, extend the inactivity expiry. Restarting the process discards both keys and state. This is not a claim of secure erasure from process memory.
+
+`CLIENT_IP_SOURCE=auto` selects Railway's edge-provided `X-Real-IP` in Railway environments and the ASGI client address elsewhere. Railway mode requires exactly one valid IP and fails closed rather than using a shared proxy address. It assumes all public API traffic enters through Railway HTTP ingress and private-environment callers are trusted; a direct public TCP listener is incompatible. Other client-supplied forwarding headers are ignored. See [deployment checks](release_2026_12_03_ip_handling.md).
+
+The analytics `standard-id-v3` algorithm, persistent HMAC secret, daily site/reporting-timezone scope, IP prefix lengths, User-Agent input, and session timeout are unchanged. Daily output rotation does not mean an independent daily secret is destroyed. The visitor SDK's DNT/GPC default is also unchanged.
 
 ## Dashboard Output Rules
 
@@ -37,6 +50,7 @@ The server-stamped reporting timezone and per-event timestamp are short-lived pr
 - KPI trend endpoints read from `dp_windows`.
 - Breakdown endpoints read from `breakdown_rollups` for days with successful reducer watermarks, falling back to bounded `raw_reports` only for unreduced days.
 - Filtered KPI/trend endpoints read from `segment_rollups` for supported segment combinations, falling back to bounded `raw_reports` only for unreduced days.
+- Segment storage does not yet provide arbitrary combinations or full-dashboard filter propagation. Missing segment coverage and filtered session semantics need the corrections recorded in the [filtering review](filtering_accuracy_review.md); a successful KPI watermark alone does not prove complete segment coverage.
 - Low-dimensional breakdown output is served from aggregate rollups without k-threshold response gates.
 - Historical import rows are aggregate-only and excluded from dimension rollups.
 - Session conversion rate uses matched `observed_sessions` and `converted_sessions` daily counts computed before raw purge. Each qualifying session counts once regardless of conversion type or repeated actions. The counts contain no identifiers, have no additional DP noise, and are included in reducer output-count reconciliation. Missing identities or aggregate-only history must not be presented as a zero or inferred conversion rate.
@@ -69,7 +83,9 @@ Collection minimization, transient IP/UA processing, daily scoped pseudonymous i
 2. The reducer wrote KPI windows and breakdown rollups for that day.
 3. The retention window has elapsed.
 4. Only rows received at or before the successful reduction time are deleted.
-5. Stored KPI and breakdown row counts match the watermark. The publication plan governs history; later billing changes must not strand raw rows or hide durable history.
+5. Stored KPI, breakdown, and segment row counts match the watermark. Segment output must carry the current semantic version and a recorded row count. The publication plan governs history; later billing changes must not strand raw rows or hide durable history.
+
+The segment coverage flag records whether complete identified event material was available for corrected filtering. It is not permission to retain unidentified/import processing rows indefinitely: those days can still purge after all applicable output/count guards pass, but cannot be presented as complete filtered history. No IP, visitor/session identifier, or event timestamp is added to durable segments by the `segments-v2` change. Old publications start uncertified; only complete retained raw days can be rebuilt. Already-purged days remain unchanged.
 
 This prevents late-arriving rows from being deleted before a later reducer pass can include them.
 

@@ -20,6 +20,8 @@ from ..entitlements import enforce_aggregate_retention
 from ..hostnames import hostname_from_payload, normalize_hostname
 from ..models import BreakdownRollup, DashboardSite, RawReport, ReducerWatermark, get_session
 from ..schemas import BreakdownResponse
+from ..segment_reporting import breakdown_buckets, load_segments, parse_filters, resolve_query
+from ..segment_rollups import BREAKDOWN_SEGMENT_DIMENSIONS
 
 router = APIRouter(tags=["metrics"])
 BreakdownDimension = Literal[
@@ -521,6 +523,7 @@ async def breakdown(
     hostname: str | None = None,
     day_type: TimePartingDayType = "all",
     label: list[str] | None = Query(default=None, max_length=50),
+    filters: list[str] | None = Query(default=None, alias="filter"),
     _auth_claims: dict | None = Depends(require_dashboard_auth),
     _site_access: None = Depends(require_site_access),
     plan: str = Depends(get_site_plan),
@@ -549,6 +552,36 @@ async def breakdown(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="hostname must be a valid host value",
         )
+    if filters:
+        normalized_filters = parse_filters(filters, hostname_filter)
+        resolve_query(normalized_filters)  # Invalid active filters are never ignored.
+        target = BREAKDOWN_SEGMENT_DIMENSIONS.get(dimension)
+        try:
+            if target is None and dimension != "day_of_week":
+                raise HTTPException(400, "Unsupported report dimension")
+            dimensions, grain = resolve_query(normalized_filters, target)
+        except HTTPException:
+            response = _empty_breakdown_response(site_id=site_id, dimension=dimension, primary_metric=primary_metric, metric_keys=metric_keys)
+            response.status = "unsupported"
+            response.reason = "This breakdown is unavailable for the selected filters."
+            return response
+        days = {day for day in _enumerate_days(start_day, end_day)
+                if dimension not in TIME_PARTING_DIMENSIONS or day_type == "all"
+                or (day.weekday() < 5) == (day_type == "weekday")}
+        result = await load_segments(
+            session=session, site_id=site_id, plan=plan, filters=normalized_filters,
+            dimensions=dimensions, grain=grain, days=days, today=await site_today(session, site_id),
+        )
+        response = breakdown_logic.build_breakdown_response_from_buckets(
+            site_id=site_id, dimension=dimension, buckets=breakdown_buckets(result, target or dimension),
+            limit=limit, labels=labels, coverage_complete=result.complete,
+        )
+        response.status = "complete" if result.complete else "partial" if result.days else "unavailable"
+        response.unavailable_days = result.unavailable_days
+        response.provisional_days = result.provisional_days
+        if result.unavailable_days:
+            response.reason = "Filtered history is unavailable for part of this period."
+        return response
     if dimension in TIME_PARTING_DIMENSIONS and _window_days(start_day, end_day) < TIME_PARTING_MIN_DAYS:
         return _empty_breakdown_response(
             site_id=site_id,
@@ -618,10 +651,9 @@ async def breakdown(
 
     site = await session.get(DashboardSite, site_id)
     site_timezone = site.timezone if site and site.timezone else "UTC"
-    report_kinds = BREAKDOWN_REPORT_KINDS[dimension]
     stmt = (
         select(RawReport)
-        .where(RawReport.site_id == site_id, RawReport.kind.in_(report_kinds))
+        .where(RawReport.site_id == site_id)
         .where(RawReport.day.in_(unreduced_days))
         .order_by(RawReport.server_received_at, RawReport.id)
     )

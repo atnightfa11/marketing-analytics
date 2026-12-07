@@ -72,13 +72,15 @@ def test_migration_preserves_users_and_analytics(migrated_database):
         async with models.async_engine.connect() as conn:
             assert await conn.scalar(text("SELECT auth_version FROM dashboard_users WHERE username='existing'")) == 0
             assert await conn.scalar(text("SELECT value FROM dp_windows WHERE site_id='migration-history'")) == 123
-            assert await conn.scalar(text("SELECT version_num FROM alembic_version")) == "2026_12_02_forecast_refresh"
+            assert await conn.scalar(text("SELECT version_num FROM alembic_version")) == "2026_12_03_segment_coverage"
             assert await conn.scalar(text("SELECT to_regclass('forecast_refreshes')")) is not None
             assert await conn.scalar(text("SELECT publication_mechanism FROM dp_windows WHERE site_id='migration-history'")) == "legacy-observed-v1"
             legacy = (await conn.execute(text("SELECT value, variance, ci80_low, ci80_high, ci95_low, ci95_high, publication_mechanism "
                                               "FROM dp_windows WHERE site_id='migration-dp-history'"))).one()
             assert tuple(legacy) == (12.345, 2, 10, 15, 9, 16, "standard-dp-v1")
             assert await conn.scalar(text("SELECT publication_mechanism FROM reducer_watermarks WHERE site_id='migration-dp-history'")) == "standard-dp-v1"
+            coverage = (await conn.execute(text("SELECT segment_version, segment_rollup_count, segment_coverage_complete FROM reducer_watermarks WHERE site_id='migration-dp-history'"))).one()
+            assert tuple(coverage) == (None, None, False)
             assert await conn.scalar(text("SELECT to_regclass('password_resets')")) is not None
             assert await conn.scalar(text("SELECT to_regclass('site_provisioning')")) is not None
             previous, cutoff = (await conn.execute(text("SELECT previous_reporting_timezone, reporting_timezone_effective_at "
@@ -502,6 +504,6 @@ def test_publication_migration_cannot_drop_active_observed_policy(migrated_datab
 
     async def check():
         async with models.async_engine.connect() as conn:
-            assert await conn.scalar(text("SELECT version_num FROM alembic_version")) == "2026_12_02_forecast_refresh"
+            assert await conn.scalar(text("SELECT version_num FROM alembic_version")) == "2026_12_03_segment_coverage"
             assert await conn.scalar(text("SELECT count(*) FROM reducer_watermarks WHERE publication_mechanism='observed-v1'")) > 0
     asyncio.run(check())

@@ -1,24 +1,25 @@
 from __future__ import annotations
 
 import datetime as dt
-import re
 from collections import defaultdict
 from dataclasses import dataclass
+from itertools import product
 from typing import Iterable
 
 from .breakdown_logic import (
     _rolling_session_markers,
+    SourceAttributes,
+    source_attributes_from_payload,
     normalize_conversion_event,
     normalize_country_code,
     normalize_device_bucket,
     normalize_page_path,
     normalize_attribution_label,
-    normalize_source_bucket,
     normalize_source_label,
     raw_report_value,
     visitor_marker,
 )
-from .engagement import engagement_totals
+from .engagement import INTERACTIVE_KINDS, engagement_totals
 from .hostnames import hostname_from_payload, normalize_hostname
 
 SEGMENT_DIMENSIONS = (
@@ -37,7 +38,12 @@ SEGMENT_DIMENSIONS = (
 SEGMENT_DIMENSION_ALIASES = {
     "goal": "conversion_type",
 }
-SOURCE_DIMENSIONS = {"channel", "source", "source_medium", "campaign", "content", "term"}
+SEGMENT_VERSION = "segments-v2"
+BREAKDOWN_SEGMENT_DIMENSIONS = {
+    "channels": "channel", "sources": "source", "source_medium": "source_medium",
+    "campaign": "campaign", "content": "content", "term": "term", "pages": "page",
+    "countries": "country", "devices": "device", "conversions": "conversion_type", "hostnames": "hostname",
+}
 SEGMENT_METRICS = (
     "pageviews",
     "sessions",
@@ -67,6 +73,14 @@ _BASE_SEGMENT_GRAINS: tuple[tuple[str, ...], ...] = (
     ("source", "device"),
     ("source", "page"),
     ("source", "conversion_type"),
+    ("source", "country", "device"),
+    ("source", "country", "page"),
+    ("source", "device", "page"),
+    ("source", "country", "device", "page"),
+    ("source", "country", "device", "conversion_type"),
+    ("page", "conversion_type"),
+    ("country", "device", "page"),
+    ("country", "device", "conversion_type"),
     ("source_medium", "country"),
     ("source_medium", "device"),
     ("source_medium", "page"),
@@ -94,75 +108,24 @@ _BASE_SEGMENT_GRAINS: tuple[tuple[str, ...], ...] = (
     ("source_medium", "country", "device", "conversion_type"),
     ("source_medium", "campaign", "country", "device"),
 )
+# Retain finite, explicit query shapes. Add the common acquisition drilldowns
+# and conversion cohorts, not the exponential cross-product of all dimensions.
+_ACQUISITION_GRAINS = tuple(
+    tuple(d for d in SEGMENT_DIMENSIONS if d in (*pair, *geo))
+    for pair in (("channel", "source"), ("source", "source_medium"), ("source", "campaign"))
+    for geo in ((), ("country",), ("device",), ("country", "device"))
+)
+_BASE_SEGMENT_GRAINS = tuple(dict.fromkeys((
+    *_BASE_SEGMENT_GRAINS, *_ACQUISITION_GRAINS,
+    *(tuple((*grain, "conversion_type")) for grain in _BASE_SEGMENT_GRAINS
+      if "conversion_type" not in grain and len(grain) <= 3),
+)))
 SUPPORTED_SEGMENT_GRAINS: tuple[tuple[str, ...], ...] = (
     ("hostname",),
     *_BASE_SEGMENT_GRAINS,
     *(("hostname", *grain) for grain in _BASE_SEGMENT_GRAINS),
 )
 SUPPORTED_SEGMENT_GRAIN_SET = {grain for grain in SUPPORTED_SEGMENT_GRAINS}
-
-SEARCH_SOURCE_SET = {
-    "google",
-    "google.com",
-    "bing",
-    "bing.com",
-    "duckduckgo",
-    "duckduckgo.com",
-    "yahoo",
-    "yahoo.com",
-    "ecosia",
-    "ecosia.org",
-    "search.brave.com",
-    "baidu.com",
-    "yandex.com",
-}
-AI_ASSISTANT_SOURCE_SET = {
-    "chatgpt",
-    "chatgpt.com",
-    "chat.openai.com",
-    "claude",
-    "claude.ai",
-    "perplexity",
-    "perplexity.ai",
-    "gemini",
-    "gemini.google.com",
-    "copilot",
-    "copilot.microsoft.com",
-}
-SOCIAL_SOURCE_SET = {
-    "reddit",
-    "reddit.com",
-    "x",
-    "x.com",
-    "t.co",
-    "linkedin",
-    "linkedin.com",
-    "facebook",
-    "facebook.com",
-    "instagram",
-    "instagram.com",
-    "youtube",
-    "youtube.com",
-    "tiktok",
-    "tiktok.com",
-    "threads.net",
-    "pinterest.com",
-}
-EMAIL_SOURCE_SET = {"email", "e-mail", "e_mail", "e mail", "gmail", "newsletter"}
-PAID_SEARCH_SOURCE_SET = {"adwords", "bing ads", "bingads", "google ads", "googleads", "microsoft ads", "microsoftads"}
-SEARCH_PAID_CLICK_IDS = {"gclid", "gbraid", "wbraid", "msclkid"}
-PAID_SIGNAL_PATTERN = re.compile(r"(^|[\s/_-])(cpc|ppc|paid|retargeting|remarketing|sponsored|display|cpm)($|[\s/_-])", re.I)
-
-
-@dataclass(frozen=True)
-class SourceAttributes:
-    channel: str
-    source: str
-    source_medium: str
-    campaign: str = "Unknown"
-    content: str = "Unknown"
-    term: str = "Unknown"
-
 
 @dataclass(frozen=True)
 class SegmentKey:
@@ -198,146 +161,6 @@ class SegmentKey:
 
 def grain_name(dimensions: Iterable[str]) -> str:
     return "+".join(dimensions)
-
-
-def _normalize_source_key(value: str) -> str:
-    normalized = value.strip().lower()
-    if not normalized:
-        return ""
-    if "://" in normalized:
-        try:
-            normalized = normalized.split("://", 1)[1]
-        except IndexError:
-            pass
-    host = normalized.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
-    if host.startswith("www."):
-        host = host[4:]
-    return host or normalized.replace("www.", "", 1)
-
-
-def _matches_source_set(value: str, candidates: set[str]) -> bool:
-    normalized = _normalize_source_key(value)
-    if not normalized:
-        return False
-    return any(normalized == candidate or normalized.endswith(f".{candidate}") for candidate in candidates)
-
-
-def _is_explicit_paid_source(value: str) -> bool:
-    normalized = value.strip().lower()
-    source_key = _normalize_source_key(value)
-    return bool(PAID_SIGNAL_PATTERN.search(normalized)) or source_key in PAID_SEARCH_SOURCE_SET
-
-
-def _channel_from_medium(medium: str, source: str) -> str | None:
-    normalized = medium.strip().lower()
-    if not normalized or normalized == "unknown":
-        return None
-    if bool(PAID_SIGNAL_PATTERN.search(normalized)):
-        if _matches_source_set(source, SOCIAL_SOURCE_SET):
-            return "Paid Social"
-        if _matches_source_set(source, SEARCH_SOURCE_SET) or _matches_source_set(source, PAID_SEARCH_SOURCE_SET):
-            return "Paid Search"
-        return "Paid Other"
-    if normalized in {"email", "e-mail", "newsletter"}:
-        return "Email"
-    if normalized in {"social", "social_media", "social-network", "social-networking"}:
-        return "Organic Social"
-    if normalized == "organic":
-        return "Organic Search" if _matches_source_set(source, SEARCH_SOURCE_SET) else "Organic"
-    if normalized in {"referral", "app", "link"}:
-        return "Referral"
-    return None
-
-
-def classify_channel_label(raw_label: str, *, bucket: str = "", medium: str = "", paid_click_id: str = "") -> str:
-    source = normalize_source_label(raw_label)
-    normalized = source.lower()
-    raw_normalized = raw_label.strip().lower()
-    paid_click = paid_click_id.strip().lower()
-    bucket_normalized = bucket.strip().lower()
-    if paid_click in SEARCH_PAID_CLICK_IDS:
-        return "Paid Search"
-    medium_channel = _channel_from_medium(medium, source)
-    if medium_channel:
-        return medium_channel
-    if normalized == "direct":
-        return "Direct"
-    has_paid_signal = _is_explicit_paid_source(raw_normalized) or _is_explicit_paid_source(normalized)
-    if has_paid_signal and (_matches_source_set(normalized, SOCIAL_SOURCE_SET) or _matches_source_set(raw_normalized, SOCIAL_SOURCE_SET)):
-        return "Paid Social"
-    if has_paid_signal and (
-        _matches_source_set(normalized, SEARCH_SOURCE_SET)
-        or _normalize_source_key(raw_normalized) in PAID_SEARCH_SOURCE_SET
-        or _normalize_source_key(normalized) in PAID_SEARCH_SOURCE_SET
-    ):
-        return "Paid Search"
-    if has_paid_signal:
-        return "Paid Other"
-    if normalized == "organic" or bucket_normalized == "organic":
-        return "Organic Search"
-    if normalized == "social" or bucket_normalized == "social":
-        return "Organic Social"
-    if normalized == "email" or bucket_normalized == "email":
-        return "Email"
-    if normalized == "paid" or bucket_normalized == "paid":
-        return "Paid Other"
-    if _matches_source_set(normalized, AI_ASSISTANT_SOURCE_SET) or _matches_source_set(raw_normalized, AI_ASSISTANT_SOURCE_SET):
-        return "AI Assistants"
-
-    if _matches_source_set(normalized, SOCIAL_SOURCE_SET) or _matches_source_set(raw_normalized, SOCIAL_SOURCE_SET):
-        return "Organic Social"
-    if _matches_source_set(normalized, SEARCH_SOURCE_SET) or _matches_source_set(raw_normalized, SEARCH_SOURCE_SET):
-        return "Organic Search"
-    if normalized in EMAIL_SOURCE_SET or raw_normalized in EMAIL_SOURCE_SET:
-        return "Email"
-    return "Referral"
-
-
-def build_source_medium_label(raw_label: str, *, channel: str, medium: str = "Unknown", paid_click_id: str = "") -> str:
-    source = normalize_source_label(raw_label)
-    if medium != "Unknown":
-        return f"{source}/{medium}"
-    if paid_click_id.strip().lower() in SEARCH_PAID_CLICK_IDS:
-        return f"{source}/cpc"
-    if channel == "Direct":
-        return f"{source}/None"
-    if channel == "Organic Search":
-        return f"{source}/Organic"
-    if channel == "Organic Social":
-        return f"{source}/Organic Social"
-    if channel == "AI Assistants":
-        return f"{source}/AI Assistant"
-    if channel == "Email":
-        return f"{source}/Email"
-    if channel == "Paid Search":
-        return f"{source}/Paid"
-    if channel == "Paid Social":
-        return f"{source}/Paid Social"
-    if channel == "Paid Other":
-        return f"{source}/Paid"
-    return f"{source}/Referral"
-
-
-def source_attributes_from_payload(payload: dict) -> SourceAttributes:
-    utm_source = normalize_attribution_label(payload.get("utm_source"), lower=True, limit=120)
-    medium = normalize_attribution_label(payload.get("utm_medium"), lower=True, limit=80)
-    paid_click_id = normalize_attribution_label(payload.get("paid_click_id"), lower=True, limit=32)
-    source = normalize_source_label(utm_source) if utm_source != "Unknown" else normalize_source_label(payload.get("referrer_source"))
-    if source == "Unknown":
-        source = normalize_source_bucket(payload.get("referrer_bucket"))
-    source = normalize_source_label(source)
-    if source == "Unknown":
-        source = "Referral"
-    bucket = payload.get("referrer_bucket") if isinstance(payload.get("referrer_bucket"), str) else ""
-    channel = classify_channel_label(source, bucket=bucket, medium=medium, paid_click_id=paid_click_id)
-    return SourceAttributes(
-        channel=channel,
-        source=source,
-        source_medium=build_source_medium_label(source, channel=channel, medium=medium, paid_click_id=paid_click_id),
-        campaign=normalize_attribution_label(payload.get("utm_campaign"), limit=160),
-        content=normalize_attribution_label(payload.get("utm_content"), limit=160),
-        term=normalize_attribution_label(payload.get("utm_term"), limit=160),
-    )
 
 
 def normalize_segment_dimension(dimension: str) -> str:
@@ -452,127 +275,82 @@ def _build_source_context(reports: list, session_markers: dict) -> dict[tuple[ob
         marker = session_markers.get(id(report))
         if marker and marker not in source_by_session:
             source_by_session[marker] = source_attributes_from_payload(payload)
+    # A session-start signal can be lost while pageviews still arrive. Keep
+    # first-touch attribution consistent across that reconstructed visit.
+    for report in sorted(reports, key=_event_timestamp):
+        marker = session_markers.get(id(report))
+        if marker and marker not in source_by_session and not report.payload.get("historical_import"):
+            source_by_session[marker] = source_attributes_from_payload(report.payload)
     return source_by_session
 
 
-def _build_session_pages(reports: list, session_markers: dict) -> dict[tuple[object, ...], set[str]]:
-    pages_by_session: defaultdict[tuple[object, ...], set[str]] = defaultdict(set)
-    for report in reports:
-        if report.kind != "pageviews":
-            continue
-        payload = report.payload if isinstance(report.payload, dict) else {}
-        if payload.get("historical_import"):
-            continue
-        marker = session_markers.get(id(report))
-        if marker:
-            page = normalize_page_path(payload.get("url"))[:220]
-            if page != "Unknown":
-                pages_by_session[marker].add(page)
-    return pages_by_session
+def segment_history_complete(reports: list) -> bool:
+    # Aggregate imports and unidentified legacy events cannot establish a
+    # complete session/dimension cohort, even when some rollups exist.
+    return bool(reports) and all(
+        isinstance(report.payload, dict)
+        and not report.payload.get("historical_import")
+        and visitor_marker(report.day, report.payload) is not None
+        for report in reports
+    )
 
 
-def _report_grain_values(
-    *,
-    report,
-    grain: tuple[str, ...],
-    dimensions: dict[str, str],
-    pages_by_session: dict[tuple[object, ...], set[str]],
-    session_markers: dict,
-) -> list[dict[str, str]]:
-    if report.kind == "uniques" and any(dimension in SOURCE_DIMENSIONS for dimension in grain):
-        return []
-    if any(dimension in {"campaign", "content", "term"} and dimensions.get(dimension) == "Unknown" for dimension in grain):
-        return []
-    if "conversion_type" in grain and report.kind not in {"conversions", "revenue"}:
-        return []
-    if "page" not in grain:
-        return [dimensions]
-    if report.kind == "pageviews":
-        return [] if dimensions["page"] == "Unknown" else [dimensions]
-    if report.kind not in {"conversions", "revenue"}:
-        return []
-    marker = session_markers.get(id(report))
-    if not marker:
-        return []
-    pages = pages_by_session.get(marker)
-    if not pages:
-        return []
-    return [{**dimensions, "page": page} for page in pages]
-
-
-def aggregate_reports_for_segments(reports: list, *, max_gap_seconds: int) -> dict[SegmentKey, dict[str, float]]:
+def aggregate_reports_for_segments(
+    reports: list, *, max_gap_seconds: int, grains: Iterable[tuple[str, ...]] | None = None,
+) -> dict[SegmentKey, dict[str, float]]:
     session_markers = _rolling_session_markers(reports, max_gap_seconds=max_gap_seconds)
     source_by_session = _build_source_context(reports, session_markers)
-    pages_by_session = _build_session_pages(reports, session_markers)
     metric_sums: defaultdict[SegmentKey, dict[str, float]] = defaultdict(lambda: {metric: 0.0 for metric in SEGMENT_METRICS})
-    session_timestamps: defaultdict[
-        tuple[SegmentKey, tuple[dt.date, str]], list[dt.datetime]
-    ] = defaultdict(list)
-    session_fallback_counts: defaultdict[SegmentKey, float] = defaultdict(float)
     visitor_markers: defaultdict[SegmentKey, set[tuple[dt.date, str]]] = defaultdict(set)
-    visitor_fallback_counts: defaultdict[SegmentKey, float] = defaultdict(float)
-    engagement_events: defaultdict[
-        tuple[SegmentKey, tuple[dt.date, str]], list[tuple[dt.datetime, str]]
-    ] = defaultdict(list)
-    touched_keys: set[SegmentKey] = set()
-
+    sessions: defaultdict[tuple, list] = defaultdict(list)
     for report in reports:
         payload = report.payload if isinstance(report.payload, dict) else {}
         if payload.get("historical_import"):
             continue
-        dimensions = _dimensions_for_report(report, source_by_session, session_markers)
-        report_visitor_marker = visitor_marker(report.day, payload)
+        sessions[session_markers.get(id(report), ("unidentified", id(report)))].append(report)
 
-        for grain in SUPPORTED_SEGMENT_GRAINS:
-            for grain_values in _report_grain_values(
-                report=report,
-                grain=grain,
-                dimensions=dimensions,
-                pages_by_session=pages_by_session,
-                session_markers=session_markers,
-            ):
-                key = SegmentKey(
-                    grain=grain_name(grain),
-                    **{dimension: grain_values[dimension] if dimension in grain else "" for dimension in SEGMENT_DIMENSIONS},
-                )
-                touched_keys.add(key)
-                metrics = metric_sums[key]
-                if report.kind == "pageviews":
-                    metrics["pageviews"] += 1.0
-                elif report.kind == "conversions":
-                    metrics["conversions"] += 1.0
-                elif report.kind == "revenue":
-                    metrics["revenue"] += raw_report_value(report)
-
-                if report_visitor_marker:
-                    session_timestamps[(key, report_visitor_marker)].append(_event_timestamp(report))
-                    engagement_events[(key, report_visitor_marker)].append((_event_timestamp(report), report.kind))
-                elif report.kind == "sessions":
-                    session_fallback_counts[key] += 1.0
-
-                if report_visitor_marker:
-                    visitor_markers[key].add(report_visitor_marker)
-                elif report.kind == "uniques":
-                    visitor_fallback_counts[key] += 1.0
-
-    rolling_sessions_by_key: defaultdict[SegmentKey, int] = defaultdict(int)
-    for (key, _visitor), timestamps in session_timestamps.items():
-        unique_timestamps = sorted(set(timestamps))
-        if not unique_timestamps:
-            continue
-        rolling_sessions_by_key[key] += 1
-        for previous, current in zip(unique_timestamps, unique_timestamps[1:]):
-            if (current - previous).total_seconds() > max_gap_seconds:
-                rolling_sessions_by_key[key] += 1
-
-    for key in touched_keys:
-        metric_sums[key]["sessions"] = float(rolling_sessions_by_key[key]) + session_fallback_counts[key]
-        metric_sums[key]["uniques"] = float(len(visitor_markers[key])) + visitor_fallback_counts[key]
-
-    for (key, _visitor), events in engagement_events.items():
-        _, bounced, duration = engagement_totals(events, max_gap_seconds=max_gap_seconds)
-        metric_sums[key]["bounced_sessions"] += bounced
-        metric_sums[key]["visit_duration_seconds"] += duration
+    requested_grains = tuple(grains) if grains is not None else SUPPORTED_SEGMENT_GRAINS
+    for marker, visit in sessions.items():
+        dimensions_by_report = {id(report): _dimensions_for_report(report, source_by_session, session_markers) for report in visit}
+        for grain in requested_grains:
+            context_dimensions = tuple(d for d in grain if d not in {"page", "conversion_type"})
+            contexts: defaultdict[tuple, list] = defaultdict(list)
+            for report in visit:
+                values = dimensions_by_report[id(report)]
+                if any(d in {"campaign", "content", "term"} and values[d] == "Unknown" for d in context_dimensions):
+                    continue
+                contexts[tuple(values[d] for d in context_dimensions)].append(report)
+            for context, events in contexts.items():
+                pages = {dimensions_by_report[id(r)]["page"] for r in events if r.kind == "pageviews"} - {"Unknown"}
+                types = {dimensions_by_report[id(r)]["conversion_type"] for r in events if r.kind in {"conversions", "revenue"}}
+                interactive = [r for r in events if r.kind in INTERACTIVE_KINDS]
+                for page, conversion_type in product(pages if "page" in grain else [""], types if "conversion_type" in grain else [""]):
+                    grain_values = dict(zip(context_dimensions, context))
+                    grain_values.update(page=page, conversion_type=conversion_type)
+                    key = SegmentKey(grain=grain_name(grain), **grain_values)
+                    metrics = metric_sums[key]
+                    # Membership is decided from the complete visit. A page
+                    # restricts pageview counts; a type restricts action counts.
+                    # Neither selection is allowed to create new sessions.
+                    metrics["pageviews"] += sum(r.kind == "pageviews" and (not page or dimensions_by_report[id(r)]["page"] == page) for r in events)
+                    actions = [r for r in events if not conversion_type or dimensions_by_report[id(r)]["conversion_type"] == conversion_type]
+                    metrics["conversions"] += sum(r.kind == "conversions" for r in actions)
+                    metrics["revenue"] += sum(raw_report_value(r) for r in actions if r.kind == "revenue")
+                    metrics["sessions"] += float(marker[0] != "unidentified" or any(r.kind == "sessions" for r in events))
+                    for report in events:
+                        visitor = visitor_marker(report.day, report.payload)
+                        if visitor:
+                            visitor_markers[key].add(visitor)
+                        elif report.kind == "uniques":
+                            metrics["uniques"] += 1
+                    if interactive:
+                        _, bounces, duration = engagement_totals(
+                            [(_event_timestamp(r), r.kind) for r in interactive], max_gap_seconds=max_gap_seconds,
+                        )
+                        metrics["visit_duration_seconds"] += duration
+                        metrics["bounced_sessions"] += bounces
+    for key, visitors in visitor_markers.items():
+        metric_sums[key]["uniques"] += len(visitors)
 
     return {
         key: {metric: value for metric, value in metrics.items() if value > 0}

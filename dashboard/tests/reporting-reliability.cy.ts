@@ -11,6 +11,9 @@ describe("Reporting reliability", () => {
       if (path === "/api/notes") return req.reply({ notes: [] });
       if (path === "/api/insights") return req.reply({ insights: [] });
       if (path === "/api/metrics") return req.reply({ metrics: [] });
+      if (path === "/api/aggregate/segment-capabilities") return req.reply({
+        version: "segments-v2", combinations: [["channel"]], aliases: { goal: "conversion_type" },
+      });
       if (path.startsWith("/api/forecast/")) return req.reply({
         status: forecastState, forecast: [], mape: null, has_anomaly: false, z_score: 0,
         trained_at: "2026-11-28T12:00:00Z", observed_days: 80, missing_days: 3,

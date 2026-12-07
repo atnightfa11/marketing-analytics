@@ -39,3 +39,6 @@ dashboard/.env
 infra/*.tfstate
 infra/.terraform/
 exa-results/
+
+# Local Netlify folder
+.netlify

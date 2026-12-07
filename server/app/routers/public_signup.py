@@ -1,9 +1,6 @@
 from __future__ import annotations
 
-import datetime as dt
 import re
-from collections import defaultdict
-from typing import DefaultDict
 from urllib.parse import quote_plus
 
 import stripe
@@ -13,6 +10,8 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..config import get_settings
+from ..client_ip import resolve_client_ip
+from ..rate_limiting import EphemeralRateLimiter
 from ..dashboard_auth import create_access_token, set_dashboard_auth_cookie
 from ..models import DashboardSite, DashboardUser, SiteApiKey, SitePlan, get_session
 from ..schemas import PublicSignupRequest, PublicSignupResponse
@@ -22,18 +21,12 @@ router = APIRouter(tags=["public-signup"])
 settings = get_settings()
 password_hasher = PasswordHasher()
 USERNAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{2,63}$")
-signup_rate_limiter: DefaultDict[str, list[float]] = defaultdict(list)
+signup_rate_limiter = EphemeralRateLimiter()
 MAX_SIGNUPS_PER_MINUTE = 20
 
 
 def _apply_signup_rate_limit(request: Request) -> None:
-    ip = request.client.host if request.client else "unknown"
-    now = dt.datetime.now(dt.timezone.utc).timestamp()
-    events = signup_rate_limiter[ip]
-    events.append(now)
-    one_minute = now - 60
-    signup_rate_limiter[ip] = [ts for ts in events if ts >= one_minute]
-    if len(signup_rate_limiter[ip]) > MAX_SIGNUPS_PER_MINUTE:
+    if not signup_rate_limiter.allow(resolve_client_ip(request), limit=MAX_SIGNUPS_PER_MINUTE):
         raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="Rate limited")
 
 

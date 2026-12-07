@@ -68,6 +68,20 @@ export interface SegmentAggregateFilter {
   value: string;
 }
 
+export interface SegmentAggregateResponse {
+  windows: AggregateWindow[];
+  coverage_complete: boolean;
+  unavailable_days: string[];
+  provisional_days: string[];
+  segment_version: string;
+}
+
+export interface SegmentCapabilities {
+  version: string;
+  combinations: string[][];
+  aliases: Record<string, string>;
+}
+
 export interface BreakdownRow {
   label: string;
   value: number;
@@ -87,6 +101,10 @@ export interface BreakdownResponse {
   truncated?: boolean;
   matched_labels?: string[] | null;
   coverage_complete?: boolean;
+  status?: "complete" | "partial" | "unavailable" | "unsupported";
+  unavailable_days?: string[];
+  provisional_days?: string[];
+  reason?: string | null;
 }
 
 export type BreakdownDimension =
@@ -521,7 +539,7 @@ export async function fetchSegmentAggregate(
   siteId?: string,
   start?: string,
   end?: string
-): Promise<AggregateWindow[]> {
+): Promise<SegmentAggregateResponse> {
   const resolvedSiteId = resolveActiveSiteId(siteId);
   const params = new URLSearchParams();
   params.set("site_id", resolvedSiteId);
@@ -536,7 +554,14 @@ export async function fetchSegmentAggregate(
     headers: authHeaders(token),
     params,
   });
-  return response.data.windows ?? [];
+  return response.data;
+}
+
+export async function fetchSegmentCapabilities(token?: string, siteId?: string): Promise<SegmentCapabilities> {
+  const response = await api.get("/api/aggregate/segment-capabilities", {
+    headers: authHeaders(token), params: { site_id: resolveActiveSiteId(siteId) },
+  });
+  return response.data;
 }
 
 export async function fetchSiteSettings(token?: string, siteId?: string): Promise<SiteSettings> {
@@ -914,12 +939,14 @@ export async function fetchBreakdown(
   limit: number = 10,
   hostname?: string,
   dayType?: TimePartingDayType,
-  labels?: string[]
+  labels?: string[],
+  filters?: SegmentAggregateFilter[]
 ): Promise<BreakdownResponse> {
   const resolvedSiteId = resolveActiveSiteId(siteId);
   const response = await api.get("/api/breakdown", {
     headers: authHeaders(token),
-    params: { site_id: resolvedSiteId, dimension, start, end, limit, hostname, day_type: dayType, label: labels },
+    params: { site_id: resolvedSiteId, dimension, start, end, limit, hostname, day_type: dayType, label: labels,
+      filter: filters?.map((filter) => `${filter.dimension}:${filter.value}`) },
     paramsSerializer: { indexes: null },
   });
   return response.data;

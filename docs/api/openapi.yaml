@@ -575,6 +575,25 @@
         }
       }
     },
+    "/api/aggregate/segment-capabilities": {
+      "get": {
+        "tags": ["metrics"],
+        "summary": "Segment capabilities",
+        "description": "Authenticated site-scoped discovery of the current segment version, aliases, and supported exact dimension combinations.",
+        "parameters": [
+          {"name": "site_id", "in": "query", "required": true, "schema": {"type": "string"}}
+        ],
+        "responses": {
+          "200": {"description": "Current segment capabilities", "content": {"application/json": {"schema": {
+            "type": "object", "properties": {
+              "version": {"type": "string"},
+              "combinations": {"type": "array", "items": {"type": "array", "items": {"type": "string"}}},
+              "aliases": {"type": "object", "additionalProperties": {"type": "string"}}
+            }
+          }}}}
+        }
+      }
+    },
     "/api/aggregate/segments": {
       "get": {
         "tags": [
@@ -959,6 +978,11 @@
               "title": "Label"
             },
             "description": "Repeat for exact comparison-row lookups. Full dimension totals are preserved."
+          },
+          {
+            "name": "filter", "in": "query", "required": false,
+            "schema": {"anyOf": [{"type": "array", "items": {"type": "string"}}, {"type": "null"}]},
+            "description": "Repeat dimension:value selections for the same AND scope as segment aggregates. Unsupported expansions return status=unsupported, not unfiltered rows."
           },
           {
             "name": "authorization",
@@ -3150,6 +3174,10 @@
     "schemas": {
       "AggregateResponse": {
         "properties": {
+          "coverage_complete": {"anyOf": [{"type": "boolean"}, {"type": "null"}], "default": null},
+          "unavailable_days": {"type": "array", "items": {"type": "string", "format": "date"}},
+          "provisional_days": {"type": "array", "items": {"type": "string", "format": "date"}},
+          "segment_version": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null},
           "site_id": {
             "type": "string",
             "title": "Site Id"
@@ -3473,6 +3501,10 @@
       },
       "BreakdownResponse": {
         "properties": {
+          "status": {"type": "string", "enum": ["complete", "partial", "unavailable", "unsupported"], "default": "complete"},
+          "unavailable_days": {"type": "array", "items": {"type": "string", "format": "date"}},
+          "provisional_days": {"type": "array", "items": {"type": "string", "format": "date"}},
+          "reason": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null},
           "truncated": {"type": "boolean", "default": false},
           "matched_labels": {"anyOf": [{"type": "array", "items": {"type": "string"}}, {"type": "null"}], "default": null},
           "coverage_complete": {"type": "boolean", "default": false},

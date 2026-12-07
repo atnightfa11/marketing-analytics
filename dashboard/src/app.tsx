@@ -1,5 +1,6 @@
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { alignComparisonDays, forecastPresentation } from "./utils/reporting";
+import { comparisonFilterCoverage, missingFilterDays, supportsFilters } from "./utils/filters";
 import { BillingUsagePanel } from "./components/BillingUsagePanel";
 import { BrowserRouter, Link, Navigate, Route, Routes, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import {
@@ -36,6 +37,9 @@ import {
   fetchMetrics,
   fetchImportHistory,
   fetchSegmentAggregate,
+  fetchSegmentCapabilities,
+  SegmentAggregateResponse,
+  SegmentCapabilities,
   fetchSiteAlertSettings,
   fetchSiteIpBlocks,
   fetchSiteAccess,
@@ -736,16 +740,21 @@ const Overview: React.FC = () => {
   const [isNoteComposerOpen, setIsNoteComposerOpen] = useState(false);
   const [hoveredNoteMarkerDay, setHoveredNoteMarkerDay] = useState<string | null>(null);
   const [selectedNoteMarkerDay, setSelectedNoteMarkerDay] = useState<string | null>(null);
-  const [aggregateMap, setAggregateMap] = useState<Record<string, AggregateWindow[]>>({});
+  const [loadedAggregateMap, setAggregateMap] = useState<Record<string, AggregateWindow[]>>({});
+  const [aggregateScope, setAggregateScope] = useState("");
+  const [segmentCoverage, setSegmentCoverage] = useState<SegmentAggregateResponse | null>(null);
+  const [segmentCapabilities, setSegmentCapabilities] = useState<SegmentCapabilities | null>(null);
   const [kpiError, setKpiError] = useState<string | null>(null);
   const [metricAnomalies, setMetricAnomalies] = useState<Record<string, boolean>>({});
   const [remoteInsights, setRemoteInsights] = useState<InsightItem[]>([]);
   const [remoteInsightsStatus, setRemoteInsightsStatus] = useState<"fallback" | "loading" | "loaded" | "error">("fallback");
-  const [breakdownData, setBreakdownData] = useState<Record<BreakdownDimension, BreakdownData>>(() => createEmptyBreakdownMap());
+  const [loadedBreakdownData, setBreakdownData] = useState<Record<BreakdownDimension, BreakdownData>>(() => createEmptyBreakdownMap());
+  const [breakdownScope, setBreakdownScope] = useState("");
   const [comparisonBreakdownData, setComparisonBreakdownData] = useState<Record<BreakdownDimension, BreakdownData>>(() =>
     createEmptyBreakdownMap()
   );
   const [comparisonBreakdownsReady, setComparisonBreakdownsReady] = useState(false);
+  const [comparisonScope, setComparisonScope] = useState("");
   const [comparisonBreakdownErrors, setComparisonBreakdownErrors] = useState<BreakdownErrorMap>({});
   const [breakdownErrors, setBreakdownErrors] = useState<BreakdownErrorMap>({});
   const [hostnameOptions, setHostnameOptions] = useState<string[]>([]);
@@ -804,16 +813,19 @@ const Overview: React.FC = () => {
   const hostnameFilter = !showSeededBreakdowns && selectedHostname !== "all" ? selectedHostname : undefined;
   const segmentAggregateFilters = useMemo(() => {
     const filters = activeFilters.map((filter) => ({ dimension: filter.dimension, value: filter.value }));
-    if (activeFilters.length > 0 && hostnameFilter) filters.push({ dimension: "hostname", value: hostnameFilter });
+    if (hostnameFilter) filters.push({ dimension: "hostname", value: hostnameFilter });
     return filters;
   }, [activeFilters, hostnameFilter]);
-  const useSegmentAggregates = !showSeededBreakdowns && activeFilters.length > 0;
+  const useSegmentAggregates = !showSeededBreakdowns && segmentAggregateFilters.length > 0;
   const [siteName, setSiteName] = useState<string | null>(null);
   const siteDisplayName = useMemo(() => dashboardSiteDisplayName(siteId, siteName), [siteId, siteName]);
   const selectedRangeBounds = useMemo(
     () => resolveRangeBounds(range, customRange, siteTimezone),
     [range, customRange.start, customRange.end, siteTimezone]
   );
+  const reportScope = JSON.stringify([siteId, token, segmentAggregateFilters, selectedRangeBounds, timePartingDayType]);
+  const breakdownData = useMemo(() => breakdownScope === reportScope ? loadedBreakdownData : createEmptyBreakdownMap(),
+    [breakdownScope, reportScope, loadedBreakdownData]);
   const aggregateFetchBounds = useMemo(() => {
     const primary = selectedRangeBounds ?? resolveRangeBounds("Last 30", { start: "", end: "" }, siteTimezone);
     if (!primary) return null;
@@ -911,6 +923,20 @@ const Overview: React.FC = () => {
     };
   }, [canQuery, siteId, token]);
 
+  const aggregateRequestScope = JSON.stringify([reportScope, aggregateFetchBounds]);
+  const aggregateMap = useMemo(() => aggregateScope === aggregateRequestScope ? loadedAggregateMap : {},
+    [aggregateScope, aggregateRequestScope, loadedAggregateMap]);
+  const currentSegmentCoverage = aggregateScope === aggregateRequestScope ? segmentCoverage : null;
+  useEffect(() => {
+    if (!canQuery || showSeededBreakdowns) return;
+    let cancelled = false;
+    setSegmentCapabilities(null);
+    fetchSegmentCapabilities(token ?? undefined, siteId)
+      .then((data) => { if (!cancelled) setSegmentCapabilities(data); })
+      .catch(() => { if (!cancelled) setSegmentCapabilities(null); });
+    return () => { cancelled = true; };
+  }, [canQuery, showSeededBreakdowns, token, siteId]);
+
   const previousSiteIdRef = useRef<string | null>(null);
   useEffect(() => {
     if (previousSiteIdRef.current === null) {
@@ -927,6 +953,7 @@ const Overview: React.FC = () => {
     if (!canQuery || !aggregateFetchBounds) {
       setKpiError(null);
       setAggregateMap({});
+      setSegmentCoverage(null);
       return;
     }
     let cancelled = false;
@@ -943,7 +970,7 @@ const Overview: React.FC = () => {
               siteId,
               aggregateFetchBounds.start,
               aggregateFetchBounds.end
-            )
+            ).then((response) => ({ windows: response.windows, coverage: response }))
           : fetchAggregate(
               metric,
               "standard",
@@ -952,7 +979,7 @@ const Overview: React.FC = () => {
               hostnameFilter,
               aggregateFetchBounds.start,
               aggregateFetchBounds.end
-            )
+            ).then((windows) => ({ windows, coverage: null }))
         ).then((data) => ({
           metric,
           data,
@@ -964,14 +991,18 @@ const Overview: React.FC = () => {
         setKpiError(null);
         const next: Record<string, AggregateWindow[]> = {};
         results.forEach((item) => {
-          next[item.metric] = item.data;
+          next[item.metric] = item.data.windows;
         });
         setAggregateMap(next);
+        setSegmentCoverage(results[0]?.data.coverage ?? null);
+        setAggregateScope(aggregateRequestScope);
       })
       .catch((error) => {
         const message = extractApiErrorMessage(error);
         if (!cancelled) {
           setAggregateMap({});
+          setSegmentCoverage(null);
+          setAggregateScope(aggregateRequestScope);
           setKpiError(message ?? "Unable to load metrics right now.");
         }
         console.error(error);
@@ -988,6 +1019,7 @@ const Overview: React.FC = () => {
     aggregateFetchBounds?.end,
     useSegmentAggregates,
     segmentAggregateFilters,
+    aggregateRequestScope,
   ]);
 
   useEffect(() => {
@@ -1313,6 +1345,7 @@ const Overview: React.FC = () => {
     ]
   );
   const breakdownDateRange = useMemo(() => {
+    if (selectedRangeBounds) return selectedRangeBounds;
     if (range === "Custom" && customRange.start && customRange.end) {
       return { start: customRange.start, end: customRange.end };
     }
@@ -1323,7 +1356,7 @@ const Overview: React.FC = () => {
       start: dailyPageviews[0].day,
       end: dailyPageviews[dailyPageviews.length - 1].day,
     };
-  }, [range, customRange, dailyPageviews]);
+  }, [range, customRange, dailyPageviews, selectedRangeBounds]);
 
   useEffect(() => {
     if (!canQuery || showSeededBreakdowns) {
@@ -1350,12 +1383,6 @@ const Overview: React.FC = () => {
   }, [canQuery, showSeededBreakdowns, token, siteId, breakdownDateRange?.start, breakdownDateRange?.end]);
 
   useEffect(() => {
-    if (selectedHostname === "all") return;
-    if (hostnameOptions.includes(selectedHostname)) return;
-    setSelectedHostname("all");
-  }, [selectedHostname, hostnameOptions]);
-
-  useEffect(() => {
     if (!canQuery) return;
     if (showSeededBreakdowns) {
       setBreakdownData(createEmptyBreakdownMap());
@@ -1377,7 +1404,9 @@ const Overview: React.FC = () => {
           end,
           dimension === "hour_of_day" ? 24 : dimension === "day_of_week" ? 7 : 10,
           hostnameFilter,
-          dimension === "hour_of_day" || dimension === "day_of_week" ? timePartingDayType : undefined
+          dimension === "hour_of_day" || dimension === "day_of_week" ? timePartingDayType : undefined,
+          undefined,
+          useSegmentAggregates ? segmentAggregateFilters : undefined
         ).then((response) => ({
           dimension,
           response,
@@ -1395,9 +1424,15 @@ const Overview: React.FC = () => {
             nextErrors[dimension] = message ?? `Unable to load ${breakdownSectionLabels[dimension].toLowerCase()} right now.`;
             return;
           }
-          next[result.value.dimension] = breakdownResponseToData(result.value.response);
+          const response = result.value.response;
+          if (response.status === "unsupported" || response.status === "unavailable" || response.unavailable_days?.length) {
+            nextErrors[dimension] = response.reason ?? "Filtered history is unavailable for this period.";
+            return;
+          }
+          next[result.value.dimension] = breakdownResponseToData(response);
         });
         setBreakdownData(next);
+        setBreakdownScope(reportScope);
         setBreakdownErrors(nextErrors);
         results.forEach((result) => {
           if (result.status === "rejected") console.error(result.reason);
@@ -1416,6 +1451,9 @@ const Overview: React.FC = () => {
     breakdownDateRange?.end,
     hostnameFilter,
     timePartingDayType,
+    segmentAggregateFilters,
+    useSegmentAggregates,
+    reportScope,
   ]);
 
   const computeKpiValues = (series: {
@@ -1459,7 +1497,12 @@ const Overview: React.FC = () => {
     bouncedSessions: dailyBouncedSessions,
     visitDurationSeconds: dailyVisitDurationSeconds,
   });
-  const scaledTotals = totals;
+  const filterHistoryMissing = useSegmentAggregates && Boolean(selectedRangeBounds &&
+    missingFilterDays(currentSegmentCoverage, selectedRangeBounds.start, selectedRangeBounds.end));
+  const kpiPanelError = kpiError ?? (filterHistoryMissing && currentSegmentCoverage
+    ? "Filtered history is unavailable for part of this period. Available dates remain on the chart." : null);
+  const scaledTotals = filterHistoryMissing || aggregateScope !== aggregateRequestScope && !showSeededBreakdowns
+    ? Object.fromEntries(Object.keys(totals).map((metric) => [metric, Number.NaN])) as typeof totals : totals;
   const availableBounds = useMemo(() => {
     if (dailySelectedAll.length === 0) return null;
     return {
@@ -1481,9 +1524,7 @@ const Overview: React.FC = () => {
       if (!prev.start || !prev.end) {
         return { start: defaultStart, end: defaultEnd };
       }
-      const nextStart = prev.start < availableBounds.min ? availableBounds.min : prev.start;
-      const nextEnd = prev.end > availableBounds.max ? availableBounds.max : prev.end;
-      return { start: nextStart, end: nextEnd };
+      return prev;
     });
   }, [availableBounds]);
 
@@ -1629,7 +1670,8 @@ const Overview: React.FC = () => {
           dimension === "hour_of_day" ? 24 : dimension === "day_of_week" ? 7 : 50,
           hostnameFilter,
           dimension === "hour_of_day" || dimension === "day_of_week" ? timePartingDayType : undefined,
-          breakdownData[dimension].rows.map((row) => row.label)
+          breakdownData[dimension].rows.map((row) => row.label),
+          useSegmentAggregates ? segmentAggregateFilters : undefined
         ).then((response) => ({
           dimension,
           response,
@@ -1645,9 +1687,15 @@ const Overview: React.FC = () => {
           console.error(result.reason);
           return;
         }
-        next[result.value.dimension] = breakdownResponseToData(result.value.response);
+        const response = result.value.response;
+        if (response.status === "unsupported" || response.status === "unavailable") {
+          nextErrors[result.value.dimension] = response.reason ?? "Comparison unavailable";
+          return;
+        }
+        next[result.value.dimension] = breakdownResponseToData(response);
       });
       setComparisonBreakdownData(next);
+      setComparisonScope(JSON.stringify([reportScope, comparisonBounds]));
       setComparisonBreakdownErrors(nextErrors);
       setComparisonBreakdownsReady(true);
     });
@@ -1665,6 +1713,9 @@ const Overview: React.FC = () => {
     hostnameFilter,
     timePartingDayType,
     breakdownData,
+    segmentAggregateFilters,
+    useSegmentAggregates,
+    reportScope,
   ]);
 
   const filterByWindow = (entries: { day: string; value: number }[], start: string, end: string) => {
@@ -1709,7 +1760,8 @@ const Overview: React.FC = () => {
     const expectedDays = enumerateDays(bounds.start, bounds.end);
     for (const metric of Object.keys(values) as (keyof typeof values)[]) {
       const observed = new Set(getSeriesForBounds(metric, bounds).filter((row) => Number.isFinite(row.value)).map((row) => row.day));
-      if (!expectedDays.every((day) => observed.has(day))) values[metric] = Number.NaN;
+      if (!expectedDays.every((day) => observed.has(day)) || useSegmentAggregates &&
+        !comparisonFilterCoverage(currentSegmentCoverage, bounds.start, bounds.end)) values[metric] = Number.NaN;
     }
     return values;
   };
@@ -1741,14 +1793,15 @@ const Overview: React.FC = () => {
         totalsByMetric,
         currentLabel: currentRangeLabel ?? range,
         comparisonLabel: comparisonRangeLabel,
-        status: !comparisonBreakdownsReady ? "loading"
-          : comparisonBreakdownErrors[dimension] ? "unavailable"
-          : comparisonBreakdownData[dimension].coverageComplete ? "ready" : "partial",
+        status: !comparisonBreakdownsReady || breakdownScope !== reportScope ||
+          comparisonScope !== JSON.stringify([reportScope, comparisonBounds]) ? "loading"
+          : comparisonBreakdownErrors[dimension] || breakdownErrors[dimension] ? "unavailable"
+          : comparisonBreakdownData[dimension].coverageComplete && breakdownData[dimension].coverageComplete ? "ready" : "partial",
         matchedLabels: comparisonBreakdownData[dimension].matchedLabels,
         truncated: comparisonBreakdownData[dimension].truncated,
       };
     },
-    [compareEnabled, comparisonBounds, comparisonRangeLabel, comparisonBreakdownsReady, comparisonBreakdownErrors, comparisonBreakdownData, currentRangeLabel, range]
+    [compareEnabled, comparisonBounds, comparisonRangeLabel, comparisonBreakdownsReady, comparisonBreakdownErrors, breakdownErrors, comparisonBreakdownData, breakdownData, currentRangeLabel, range, comparisonScope, breakdownScope, reportScope]
   );
   const insightComparisonBounds = comparisonBounds ?? previousBounds;
   useEffect(() => {
@@ -2242,9 +2295,13 @@ const Overview: React.FC = () => {
         return prev.filter((f) => !(f.dimension === dimension && f.value === row.label));
       }
       const withoutSameDimension = prev.filter((f) => f.dimension !== dimension);
-      return [...withoutSameDimension, { dimension, value: row.label, share }];
+      const next = [...withoutSameDimension, { dimension, value: row.label, share }];
+      const scoped = hostnameFilter ? [...next, { dimension: "hostname", value: hostnameFilter }] : next;
+      return showSeededBreakdowns || supportsFilters(segmentCapabilities, scoped) ? next : prev;
     });
   };
+  const canFilter = (dimension: string) => showSeededBreakdowns || supportsFilters(segmentCapabilities,
+    [...segmentAggregateFilters.filter((filter) => filter.dimension !== dimension), { dimension, value: "" }]);
 
   const removeFilter = (dimension: string, value: string) => {
     setActiveFilters((prev) => prev.filter((f) => !(f.dimension === dimension && f.value === value)));
@@ -2518,10 +2575,9 @@ const Overview: React.FC = () => {
     setSearchParams,
   ]);
 
-  // Reconcile active filter shares against current breakdown data so URL-hydrated filters
-  // and range changes produce accurate KPI/trend scaling.
+  // Legacy demo fixtures use shares; live reports use exact server-side filters.
   useEffect(() => {
-    if (activeFilters.length === 0) return;
+    if (!showSeededBreakdowns || activeFilters.length === 0) return;
     const dimensionSources: Record<
       string,
       { rows: BreakdownTableRow[]; total: number; primaryMetric: BreakdownMetricKey } | undefined
@@ -2814,10 +2870,10 @@ const Overview: React.FC = () => {
   ]);
   const insightItems = useMemo(
     () =>
-      remoteInsightsStatus === "loaded"
+      useSegmentAggregates ? [] : remoteInsightsStatus === "loaded"
         ? remoteInsights.map((item) => ({ label: item.label, text: item.text }))
         : fallbackInsightItems,
-    [remoteInsightsStatus, remoteInsights, fallbackInsightItems]
+    [useSegmentAggregates, remoteInsightsStatus, remoteInsights, fallbackInsightItems]
   );
   const dashboardControlClass =
     "h-8 rounded-md border border-[#DDE4EC] bg-white px-3 text-xs font-medium text-[#424A57] shadow-sm outline-none transition-colors hover:border-[#C7D0DC] focus:border-[#5b55ff]";
@@ -2868,6 +2924,10 @@ const Overview: React.FC = () => {
   };
 
   const slugify = (value: string) => value.toLowerCase().replace(/\s+/g, "-");
+  const csvFilterScope = `"${segmentAggregateFilters.map(({ dimension, value }) => `${dimension}:${value}`).join("; ").replace(/"/g, '""')}"`;
+  const csvCoverage = (day: string) => !useSegmentAggregates ? ""
+    : !currentSegmentCoverage || currentSegmentCoverage.unavailable_days.includes(day) ? "unavailable"
+    : currentSegmentCoverage.provisional_days.includes(day) ? "provisional" : "complete";
   const downloadCsv = (lines: string[], filename: string) => {
     const blob = new Blob([lines.join("\n")], { type: "text/csv;charset=utf-8;" });
     const url = URL.createObjectURL(blob);
@@ -2885,6 +2945,7 @@ const Overview: React.FC = () => {
     const metricKeys = [...aggregateMetricKeys];
     const forecasts = await Promise.all(
       metricKeys.map(async (metric) => {
+        if (useSegmentAggregates) return { metric, forecast: [] as ForecastEntry[] };
         if (metric === selectedMetric) {
           return { metric, forecast };
         }
@@ -2898,7 +2959,7 @@ const Overview: React.FC = () => {
       })
     );
     const forecastMap = new Map(forecasts.map((item) => [item.metric, item.forecast]));
-    const lines: string[] = [["date", "metric", "actual", "forecast", "forecast_lower", "forecast_upper"].join(",")];
+    const lines: string[] = [["date", "metric", "actual", "forecast", "forecast_lower", "forecast_upper", "filters", "filter_coverage"].join(",")];
     metricKeys.forEach((metric) => {
       const actualEntries = getDailySeries(metric);
       const actualByDay = new Map(actualEntries.map((row) => [row.day, row.value]));
@@ -2906,7 +2967,7 @@ const Overview: React.FC = () => {
       const metricForecast = forecastMap.get(metric) ?? [];
       const metricWindow = resolveForecastWindow(metricForecast, lastDay, selectedForecast);
       const forecastByDay = new Map(metricWindow.entries.map((entry) => [entry.day, entry]));
-      const days = Array.from(new Set([...actualByDay.keys(), ...forecastByDay.keys()])).sort((a, b) =>
+      const days = Array.from(new Set([...(primaryRangeBounds ? enumerateDays(primaryRangeBounds.start, primaryRangeBounds.end) : []), ...actualByDay.keys(), ...forecastByDay.keys()])).sort((a, b) =>
         a.localeCompare(b)
       );
       const toCell = (value?: number) => {
@@ -2925,6 +2986,8 @@ const Overview: React.FC = () => {
             toCell(forecastRow?.yhat),
             toCell(forecastRow?.yhat_lower),
             toCell(forecastRow?.yhat_upper),
+            csvFilterScope,
+            csvCoverage(day),
           ].join(",")
         );
       });
@@ -2953,7 +3016,7 @@ const Overview: React.FC = () => {
       return safeValue.toFixed(0);
     };
     const lines = [
-      ["date", "actual", "forecast", "forecast_lower", "forecast_upper"].join(","),
+      ["date", "actual", "forecast", "forecast_lower", "forecast_upper", "filters", "filter_coverage"].join(","),
       ...csvRows.map((row) =>
         [
           row.day,
@@ -2961,6 +3024,8 @@ const Overview: React.FC = () => {
           toCell(row.forecast),
           toCell(row.lower),
           toCell(row.upper),
+          csvFilterScope,
+          csvCoverage(row.day),
         ].join(",")
       ),
     ];
@@ -2981,8 +3046,8 @@ const Overview: React.FC = () => {
   };
   const csvRows = useMemo(() => {
     const actualByDay = new Map(dailySelected.map((row) => [row.day, row.value]));
-    const forecastByDay = new Map(forecastHorizon.map((entry) => [entry.day, entry]));
-    const days = Array.from(new Set([...actualByDay.keys(), ...forecastByDay.keys()])).sort((a, b) =>
+    const forecastByDay = new Map((useSegmentAggregates ? [] : forecastHorizon).map((entry) => [entry.day, entry]));
+    const days = Array.from(new Set([...(primaryRangeBounds ? enumerateDays(primaryRangeBounds.start, primaryRangeBounds.end) : []), ...actualByDay.keys(), ...forecastByDay.keys()])).sort((a, b) =>
       a.localeCompare(b)
     );
     return days.map((day) => {
@@ -2996,7 +3061,7 @@ const Overview: React.FC = () => {
         upper: forecastRow?.yhat_upper,
       };
     });
-  }, [dailySelected, forecastHorizon]);
+  }, [dailySelected, forecastHorizon, useSegmentAggregates, primaryRangeBounds]);
   const timePartingError =
     [breakdownErrors.hour_of_day, breakdownErrors.day_of_week].filter(Boolean).join(" ") || null;
   const liveStatusMessage = useMemo(() => {
@@ -3004,14 +3069,14 @@ const Overview: React.FC = () => {
       .filter(([, message]) => Boolean(message))
       .map(([dimension, message]) => `${breakdownSectionLabels[dimension]}: ${message}`);
     return [
-      kpiError ? `Metrics: ${kpiError}` : null,
+      kpiPanelError ? `Metrics: ${kpiPanelError}` : null,
       forecastError ? `Forecast: ${forecastError}` : null,
       hostnameError ? `Hostnames: ${hostnameError}` : null,
       ...breakdownMessages,
     ]
       .filter(Boolean)
       .join(" ");
-  }, [breakdownErrors, forecastError, hostnameError, kpiError]);
+  }, [breakdownErrors, forecastError, hostnameError, kpiPanelError]);
   const renderNoteMarkerLabel = (day: string) => (props: { viewBox?: { x?: number; y?: number; height?: number } }) => {
     const viewBox = props.viewBox ?? {};
     const x = Number(viewBox.x ?? 0);
@@ -3099,6 +3164,9 @@ const Overview: React.FC = () => {
                   title={selectedHostname === "all" ? "All hostnames" : selectedHostname}
                 >
                   <option value="all">All hostnames</option>
+                  {selectedHostname !== "all" && !hostnameOptions.includes(selectedHostname) && (
+                    <option value={selectedHostname}>{selectedHostname}</option>
+                  )}
                   {hostnameOptions.map((host) => (
                     <option key={host} value={host}>
                       {host}
@@ -3266,7 +3334,7 @@ const Overview: React.FC = () => {
           showDetailedComparison={compareEnabled}
           selectedMetric={selectedMetric}
           onSelectMetric={setSelectedMetric}
-          error={kpiError}
+          error={kpiPanelError}
         />
         {!useSegmentAggregates &&
           forecastMeta?.has_anomaly &&
@@ -3347,7 +3415,7 @@ const Overview: React.FC = () => {
                 Clear all
               </button>
               <span className="ml-auto text-[11px] text-white/70">
-                Trend and KPI views use stored segment rollups where available.
+                Filtered view
               </span>
             </div>
           </div>
@@ -4032,6 +4100,7 @@ const Overview: React.FC = () => {
               rowDimension={acquisitionDimensionKey}
               activeFilters={activeFilters}
               onToggleFilter={toggleFilter}
+              canFilter={canFilter}
               emptyState={acquisitionEmptyState}
               error={showSeededBreakdowns ? null : breakdownErrors[acquisitionBackendDimension] ?? null}
             />
@@ -4048,6 +4117,7 @@ const Overview: React.FC = () => {
               rowDimension={breakdownCards[0]?.dimension}
               activeFilters={activeFilters}
               onToggleFilter={toggleFilter}
+              canFilter={canFilter}
             />
             <TableBlock
               title="Countries"
@@ -4062,6 +4132,7 @@ const Overview: React.FC = () => {
               rowDimension={breakdownCards[1]?.dimension}
               activeFilters={activeFilters}
               onToggleFilter={toggleFilter}
+              canFilter={canFilter}
             />
             <TableBlock
               title="Devices"
@@ -4076,6 +4147,7 @@ const Overview: React.FC = () => {
               rowDimension={breakdownCards[2]?.dimension}
               activeFilters={activeFilters}
               onToggleFilter={toggleFilter}
+              canFilter={canFilter}
             />
           </div>
         </section>
@@ -4085,6 +4157,7 @@ const Overview: React.FC = () => {
             <GoalsProgressCard
               goals={dashboardGoals}
               values={goalCurrentValues}
+              unavailableReason={useSegmentAggregates ? "Site-wide targets are not evaluated for filtered views." : kpiPanelError ?? undefined}
               dayCount={selectedRangeDayCount}
               rangeLabel={currentRangeLabel ?? range}
               siteId={siteId}
@@ -4102,6 +4175,7 @@ const Overview: React.FC = () => {
               rowDimension={breakdownCards[3]?.dimension}
               activeFilters={activeFilters}
               onToggleFilter={toggleFilter}
+              canFilter={canFilter}
             />
             <div className="md:col-span-2">
               <TimePartingHeatmap

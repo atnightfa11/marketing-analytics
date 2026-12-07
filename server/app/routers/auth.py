@@ -1,9 +1,5 @@
 from __future__ import annotations
 
-import datetime as dt
-from collections import defaultdict
-from typing import DefaultDict
-
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -17,13 +13,15 @@ from ..dashboard_auth import (
     validate_credentials_async,
 )
 from ..entitlements import effective_plan_for_record
+from ..client_ip import resolve_client_ip
+from ..rate_limiting import EphemeralRateLimiter
 from ..dependencies import get_site_plan
 from ..models import DashboardSite, DashboardSiteAccess, DashboardUser, SitePlan, get_session
 from ..schemas import AuthLoginRequest, AuthLoginResponse, AuthMeResponse, AuthStatusResponse, DashboardSiteSummary, DashboardSitesResponse
 
 router = APIRouter(tags=["auth"])
 
-login_rate_limiter: DefaultDict[str, list[float]] = defaultdict(list)
+login_rate_limiter = EphemeralRateLimiter()
 
 
 def _apply_login_rate_limit(request: Request) -> None:
@@ -31,13 +29,7 @@ def _apply_login_rate_limit(request: Request) -> None:
     limit = settings.LOGIN_RATE_LIMIT_PER_MINUTE
     if limit <= 0:
         return
-    ip = request.client.host if request.client else "unknown"
-    now = dt.datetime.now(dt.timezone.utc).timestamp()
-    window_start = now - 60
-    recent = [ts for ts in login_rate_limiter[ip] if ts >= window_start]
-    recent.append(now)
-    login_rate_limiter[ip] = recent
-    if len(recent) > limit:
+    if not login_rate_limiter.allow(resolve_client_ip(request), limit=limit):
         raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="Too many login attempts")
 
 

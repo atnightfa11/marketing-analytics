@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import datetime as dt
+import asyncio
+from contextlib import suppress
 import logging
 import os
 
@@ -19,6 +21,7 @@ from .maintenance import purge_expired_upload_tokens
 from .metrics_auth import MetricsAuthMiddleware
 from .models import async_session_factory
 from .ops_alerts import notify_ops_alert
+from .rate_limiting import cleanup_rate_limiters_periodically
 from .scheduler.nightly_reduce import reduce_reports, unreduced_recent_raw_days
 from .scheduler.prophet_job import refresh_site_metric_forecast
 from .models import Base, async_engine, init_db
@@ -99,7 +102,7 @@ prometheus_counters = {
         "tokens_revoked_total", "Count of token revocations", ["site_id"]
     ),
     "requests_rate_limited_total": Counter(
-        "requests_rate_limited_total", "Requests dropped for rate limiting", ["site_id", "ip"]
+        "requests_rate_limited_total", "Requests dropped for rate limiting", ["site_id"]
     ),
     "anomaly_flagged_total": Counter(
         "anomaly_flagged_total", "Anomalies flagged by detector", ["site_id", "metric"]
@@ -159,6 +162,7 @@ async def on_startup():
     else:
         logger.info("Skipping create_all; database schema is managed by Alembic migrations")
     await init_db()
+    app.state.rate_limit_cleanup = asyncio.create_task(cleanup_rate_limiters_periodically())
     try:
         async with async_session_factory() as session:
             deleted_tokens = await purge_expired_upload_tokens(session)
@@ -265,6 +269,11 @@ async def on_startup():
 
 @app.on_event("shutdown")
 async def on_shutdown():
+    cleanup_task = getattr(app.state, "rate_limit_cleanup", None)
+    if cleanup_task:
+        cleanup_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await cleanup_task
     scheduler = getattr(app.state, "dev_scheduler", None)
     if scheduler:
         scheduler.shutdown(wait=False)

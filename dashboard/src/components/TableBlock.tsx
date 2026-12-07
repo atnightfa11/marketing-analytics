@@ -26,6 +26,7 @@ export const TableBlock: React.FC<{
   rowDimension?: string;
   comparison?: BreakdownComparisonContext | null;
   activeFilters?: ActiveFilter[];
+  canFilter?: (dimension: string) => boolean;
   onToggleFilter?: (dimension: string, row: BreakdownTableRow, total: number, primaryMetric: BreakdownMetricKey) => void;
 }> = ({
   title,
@@ -40,6 +41,7 @@ export const TableBlock: React.FC<{
   rowDimension,
   comparison,
   activeFilters,
+  canFilter,
   onToggleFilter,
 }) => {
   const [expanded, setExpanded] = useState(false);
@@ -129,6 +131,8 @@ export const TableBlock: React.FC<{
               <div className="grid items-center gap-2" style={gridStyle}>
                 <button
                   type="button"
+                  disabled={Boolean(rowDimension && !isActive && canFilter && !canFilter(rowDimension))}
+                  title={rowDimension && canFilter && !canFilter(rowDimension) ? "This filter combination is unavailable" : undefined}
                   className={`flex min-w-0 items-center gap-2 rounded-sm py-1.5 text-left ${textSize} text-[#374151] transition-colors ${
                     rowDimension && onToggleFilter
                       ? isActive

@@ -1,8 +1,6 @@
 from __future__ import annotations
 
 import datetime as dt
-from collections import defaultdict
-from typing import DefaultDict
 from urllib.parse import urlsplit
 
 from argon2 import PasswordHasher, exceptions as argon_exceptions
@@ -11,6 +9,8 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..config import get_settings
+from ..client_ip import resolve_client_ip
+from ..rate_limiting import EphemeralRateLimiter
 from ..dashboard_auth import require_dashboard_auth
 from ..dependencies import require_site_access
 from ..entitlements import billing_record_for_site, effective_plan_for_record, require_active_collection
@@ -22,7 +22,7 @@ from ..schemas import SdkBootstrapConfig, SdkBootstrapRequest, SdkBootstrapRespo
 router = APIRouter(tags=["sdk"])
 settings = get_settings()
 password_hasher = PasswordHasher()
-bootstrap_rate_limiter: DefaultDict[tuple[str, str, str], list[float]] = defaultdict(list)
+bootstrap_rate_limiter = EphemeralRateLimiter()
 
 
 def _parse_site_key(site_key: str) -> tuple[str, str]:
@@ -44,13 +44,7 @@ def _normalize_origin(value: str) -> str:
 
 
 def _apply_bootstrap_rate_limit(site_id: str, origin: str, ip: str) -> None:
-    now = dt.datetime.now(dt.timezone.utc).timestamp()
-    key = (site_id, origin, ip)
-    events = bootstrap_rate_limiter[key]
-    events.append(now)
-    one_minute = now - 60
-    bootstrap_rate_limiter[key] = [ts for ts in events if ts >= one_minute]
-    if len(bootstrap_rate_limiter[key]) > settings.SDK_BOOTSTRAP_RATE_LIMIT_PER_MINUTE:
+    if not bootstrap_rate_limiter.allow(site_id, origin, ip, limit=settings.SDK_BOOTSTRAP_RATE_LIMIT_PER_MINUTE):
         raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="Rate limited")
 
 
@@ -91,7 +85,7 @@ async def sdk_bootstrap(
     if not origin_matches_allowed_pattern(origin, key_record.allowed_origin_pattern):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Origin not allowed for this site key")
 
-    ip = request.client.host if request.client else "unknown"
+    ip = resolve_client_ip(request)
     _apply_bootstrap_rate_limit(key_record.site_id, origin, ip)
 
     await require_active_collection(session, key_record.site_id)

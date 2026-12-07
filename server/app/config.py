@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
+from typing import Literal
 from pydantic import BaseModel, Field, model_validator
 from urllib.parse import urlsplit
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -44,6 +45,7 @@ class Settings(BaseSettings):
   SESSION_WINDOW_MINUTES: int = Field(default=30)
   SESSION_HMAC_IP_PREFIX_V4: int = Field(default=32)
   SESSION_HMAC_IP_PREFIX_V6: int = Field(default=64)
+  CLIENT_IP_SOURCE: Literal["auto", "direct", "railway"] = "auto"
   BOT_FILTER_ENABLED: bool = Field(default=True)
   BOT_FILTER_MIN_CF_SCORE: int = Field(default=30)
   BOT_FILTER_UA_PATTERNS_CSV: str | None = None
@@ -239,6 +241,11 @@ class Settings(BaseSettings):
 
   def metrics_exposure_safe(self) -> bool:
     return not self.METRICS_PUBLIC
+
+  def client_ip_source(self) -> str:
+    if self.CLIENT_IP_SOURCE != "auto":
+      return self.CLIENT_IP_SOURCE
+    return "railway" if self.RAILWAY_ENVIRONMENT or self.RAILWAY_ENVIRONMENT_NAME else "direct"
 
   def missing_production_secrets(self) -> list[str]:
     required: list[tuple[str, str | None]] = [("SESSION_HMAC_SECRET", self.SESSION_HMAC_SECRET)]

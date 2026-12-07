@@ -696,6 +696,24 @@ def aggregate_reports_for_breakdown(
     hostname_filter: str | None = None,
     day_type: TimePartingDayType = "all",
 ) -> dict[str, dict[str, float]]:
+    # Share session membership with filtered trends. Imports contain no
+    # dimension evidence; legacy unidentified reports keep their old fallback.
+    from .segment_rollups import BREAKDOWN_SEGMENT_DIMENSIONS, aggregate_reports_for_segments, grain_name
+
+    live_reports = [report for report in reports if not report.payload.get("historical_import")]
+    if dimension in BREAKDOWN_SEGMENT_DIMENSIONS and live_reports and all(
+        visitor_marker(report.day, report.payload) for report in live_reports
+    ):
+        target = BREAKDOWN_SEGMENT_DIMENSIONS[dimension]
+        grain = ("hostname", target) if hostname_filter and target != "hostname" else (target,)
+        segments = aggregate_reports_for_segments(live_reports, max_gap_seconds=max(1, settings.SESSION_WINDOW_MINUTES) * 60, grains=[grain])
+        result = defaultdict(lambda: defaultdict(float))
+        for key, metrics in segments.items():
+            if key.grain == grain_name(grain) and (not hostname_filter or key.hostname == hostname_filter):
+                for metric in BREAKDOWN_METRIC_ORDER[dimension]:
+                    result[getattr(key, target)][metric] += metrics.get(metric, 0.0)
+        return dict(result)
+
     metric_keys = BREAKDOWN_METRIC_ORDER[dimension]
     buckets: defaultdict[str, dict[str, float]] = defaultdict(lambda: blank_metric_map(metric_keys))
     totals = blank_metric_map(metric_keys)
@@ -718,6 +736,8 @@ def aggregate_reports_for_breakdown(
                 source_by_session[marker] = source_attributes_from_payload(payload)
 
     for report in reports:
+        if report.kind not in BREAKDOWN_REPORT_KINDS[dimension]:
+            continue
         payload = report.payload if isinstance(report.payload, dict) else {}
         if payload.get("historical_import"):
             continue

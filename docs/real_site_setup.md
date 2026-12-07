@@ -52,6 +52,7 @@ Set these environment variables on the backend service:
 - `SESSION_HMAC_SECRET=<strong-random-secret>` (required for Standard plan ingest)
 - `SESSION_HMAC_IP_PREFIX_V4=32` (default; Standard visitor/session HMAC input uses full IPv4 before discarding raw IP)
 - `SESSION_HMAC_IP_PREFIX_V6=64` (default; Standard visitor/session HMAC input uses IPv6 /64 before discarding raw IP)
+- `CLIENT_IP_SOURCE=auto` (default; Railway environments require edge-provided `X-Real-IP`, other environments use the ASGI client address). Do not expose the API via a public TCP proxy or trust arbitrary forwarded headers. See the [IP-handling release checks](release_2026_12_03_ip_handling.md); no HMAC secret rotation or SDK replacement is required.
 - `GEOIP_COUNTRY_DB_PATH=/tmp/geoip-country.mmdb` (optional; path where API reads/writes GeoIP MMDB)
 - `GEOIP_COUNTRY_DB_URL=https://download.db-ip.com/free/dbip-country-lite-{year_month}.mmdb.gz` (optional; startup auto-download)
 - `GEOIP_COUNTRY_DB_DOWNLOAD_TIMEOUT_SECONDS=20` (optional; startup download timeout)
